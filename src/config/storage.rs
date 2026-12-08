@@ -153,10 +153,11 @@ pub fn default_model_path() -> Result<PathBuf, ConfigError> {
     default_model_directory().map(|directory| directory.join("ggml-small.en.bin"))
 }
 
-/// คืน path ไฟล์ debug transcript ใต้ home directory โดยยังไม่สร้าง directory
+/// คืน path ไฟล์ debug transcript จาก directory ที่กำหนดหรือค่าเริ่มต้นใต้ home
 pub fn default_debug_log_path() -> Result<PathBuf, ConfigError> {
-    absolute_environment_path("HOME")
-        .map(|home| home.join(".subtitle-live/logs/transcript-debug.jsonl"))
+    absolute_environment_path("SUBTITLE_LIVE_LOG_DIR")
+        .or_else(|| absolute_environment_path("HOME").map(|home| home.join(".subtitle-live/logs")))
+        .map(|directory| directory.join("transcript-debug.jsonl"))
         .ok_or(ConfigError::DataDirectoryUnavailable)
 }
 

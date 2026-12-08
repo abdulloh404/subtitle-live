@@ -475,7 +475,10 @@ Before calling a future `.deb` release-ready, verify at minimum:
 | --- | --- |
 | Configuration | `$XDG_CONFIG_HOME/subtitle-live/config.toml` or `~/.config/subtitle-live/config.toml` |
 | Whisper models | `~/.subtitle-live/models/` |
-| Optional transcript debug log | `~/.subtitle-live/logs/transcript-debug.jsonl` |
+| Optional transcript debug log | `logs/transcript-debug.jsonl` with `make run` or `~/.subtitle-live/logs/transcript-debug.jsonl` when launched directly |
+
+Set `SUBTITLE_LIVE_LOG_DIR` to an absolute directory to override the transcript
+debug log location.
 
 Audio and transcription stay local. Captured audio is not written to disk by
 the normal pipeline. Raw transcript debug collection is disabled at every app

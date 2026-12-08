@@ -26,6 +26,7 @@ release:
 	$(COMPUTE_ENV) && cargo build --release $(COMPUTE_FEATURES)
 
 # เปิดแอปพร้อม structured debug log ตามค่าใน src/logging.rs
+run: export SUBTITLE_LIVE_LOG_DIR ?= $(CURDIR)/logs
 run:
 	$(COMPUTE_ENV) && cargo run $(COMPUTE_FEATURES)
 
