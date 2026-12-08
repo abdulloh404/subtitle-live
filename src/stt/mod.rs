@@ -560,8 +560,9 @@ impl PartialStabilityGate {
         incoming: Vec<HypothesisWord>,
         previous_partial: &str,
         allow_preview: bool,
+        window_start_sample: usize,
     ) -> Option<(String, bool)> {
-        let confirmed = self.confirm_words(incoming);
+        let confirmed = self.confirm_words(incoming, window_start_sample);
         let confirmed_text = joined_words(&self.confirmed_context);
         let max_trimmed_words =
             if self.preview_active && self.confirmed_context.len() == MAX_CONFIRMED_CONTEXT_WORDS {
@@ -623,12 +624,12 @@ impl PartialStabilityGate {
 
     #[cfg(test)]
     fn confirm(&mut self, hypothesis: &str) -> Option<String> {
-        self.confirm_words(timing::untimed_words(hypothesis))
+        self.confirm_words(timing::untimed_words(hypothesis), 0)
             .then(|| joined_words(&self.confirmed_context))
     }
 
     /// ยืนยันคำที่ตรงทั้งข้อความและช่วงเสียง แล้วสะสม context ข้าม rolling window
-    fn confirm_words(&mut self, incoming: Vec<HypothesisWord>) -> bool {
+    fn confirm_words(&mut self, incoming: Vec<HypothesisWord>, window_start_sample: usize) -> bool {
         if incoming.is_empty() {
             self.previous_hypothesis.clear();
             return false;
@@ -661,25 +662,26 @@ impl PartialStabilityGate {
         if context.is_empty() {
             *context = confirmed;
         } else if !confirmed_run_is_contained(context, &confirmed) {
-            let append_start =
-                if let Some((_, start)) = confirmed_context_append_start(context, &confirmed) {
-                    start
-                } else if let Some((retained, overlap)) =
-                    confirmed_context_tail_revision(context, &confirmed)
-                {
-                    context.truncate(retained);
-                    overlap
-                } else if let Some(last) = context.last().and_then(|word| word.span)
-                    && all_words_timed(&confirmed)
-                {
-                    // คำจากเสียงเดิมที่ไม่มี anchor อาจเป็นการถอดใหม่ จึงต่อเฉพาะคำที่เกิดหลังบริบท
-                    confirmed
-                        .iter()
-                        .position(|word| word.span.is_some_and(|span| last.ends_before(span)))
-                        .unwrap_or(confirmed.len())
-                } else {
-                    0
-                };
+            let append_start = if let Some((_, start)) =
+                confirmed_context_append_start(context, &confirmed)
+            {
+                start
+            } else if let Some((retained, overlap)) =
+                confirmed_context_tail_revision(context, &confirmed)
+            {
+                context.truncate(retained);
+                overlap
+            } else if let Some(last) = context.last().and_then(|word| word.span)
+                && all_words_timed(&confirmed)
+            {
+                let after_context = confirmed
+                    .iter()
+                    .position(|word| word.span.is_some_and(|span| last.ends_before(span)))
+                    .unwrap_or(confirmed.len());
+                skip_words_still_in_window(context, &confirmed, after_context, window_start_sample)
+            } else {
+                0
+            };
             context.extend(confirmed[append_start..].iter().cloned());
         }
         let excess = context.len().saturating_sub(MAX_CONFIRMED_CONTEXT_WORDS);
@@ -1063,9 +1065,12 @@ impl ActiveStt {
         let allow_preview = self.last_partial_at.is_some_and(|last_partial_at| {
             published_at.saturating_duration_since(last_partial_at) >= PARTIAL_PREVIEW_DELAY
         });
-        let (text, is_aligned) =
-            self.partial_stability
-                .next_partial(words, &self.previous_partial, allow_preview)?;
+        let (text, is_aligned) = self.partial_stability.next_partial(
+            words,
+            &self.previous_partial,
+            allow_preview,
+            self.rolling_start_sample,
+        )?;
         self.previous_partial.clone_from(&text);
         self.previous_partial_aligned = is_aligned;
         self.last_partial_at = Some(published_at);
@@ -1186,6 +1191,34 @@ fn longest_common_word_run(
 fn confirmed_run_is_contained(previous: &[HypothesisWord], incoming: &[HypothesisWord]) -> bool {
     longest_common_word_run(previous, incoming)
         .is_some_and(|(_, _, matched)| matched == incoming.len())
+}
+
+/// ข้ามคำท้ายเดิมที่ยังอยู่ในเสียงของ window นี้ แม้ timestamp ที่ Whisper ประเมินจะเลื่อน
+fn skip_words_still_in_window(
+    context: &[HypothesisWord],
+    incoming: &[HypothesisWord],
+    after_context: usize,
+    window_start_sample: usize,
+) -> usize {
+    // ถ้าผลใหม่เริ่มหลังคำเดิมทั้งชุด ผู้พูดอาจพูดวลีเดิมซ้ำจริง
+    if after_context == 0 {
+        return 0;
+    }
+    let maximum = context.len().min(incoming.len());
+    (after_context + 1..=maximum)
+        .rev()
+        .find(|&length| {
+            let suffix = &context[context.len() - length..];
+            suffix
+                .iter()
+                .zip(incoming)
+                .all(|(old, new)| stability_words_equal(&old.text, &new.text))
+                && suffix[after_context..].iter().all(|word| {
+                    word.span
+                        .is_some_and(|span| span.start >= window_start_sample)
+                })
+        })
+        .unwrap_or(after_context)
 }
 
 /// หาตำแหน่งคำใหม่หลัง anchor ที่เชื่อมกับท้าย confirmed context ได้ดีที่สุด
@@ -1437,15 +1470,15 @@ mod tests {
         let mut gate = PartialStabilityGate::default();
 
         assert_eq!(
-            gate.next_partial(untimed_words("We should go"), "", false),
+            gate.next_partial(untimed_words("We should go"), "", false, 0),
             Some(("We".to_owned(), false))
         );
         assert_eq!(
-            gate.next_partial(untimed_words("We might leave"), "We", false),
+            gate.next_partial(untimed_words("We might leave"), "We", false, 0),
             None
         );
         assert_eq!(
-            gate.next_partial(untimed_words("We might leave"), "We", false),
+            gate.next_partial(untimed_words("We might leave"), "We", false, 0),
             Some(("We might leave".to_owned(), false))
         );
     }
@@ -1459,30 +1492,35 @@ mod tests {
         let incoming = "We might leave after lunch with friends";
 
         assert_eq!(
-            gate.next_partial(untimed_words(incoming), visible, false),
+            gate.next_partial(untimed_words(incoming), visible, false, 0),
             None
         );
         gate.confirm(visible);
         assert_eq!(
-            gate.next_partial(untimed_words(incoming), visible, true),
+            gate.next_partial(untimed_words(incoming), visible, true, 0),
             Some(("We might leave after lunch with".to_owned(), false))
         );
 
         let preview = "We might leave after lunch with";
         assert_eq!(
-            gate.next_partial(untimed_words("We might leave after dinner"), preview, true),
+            gate.next_partial(
+                untimed_words("We might leave after dinner"),
+                preview,
+                true,
+                0
+            ),
             None
         );
         assert_eq!(
-            gate.next_partial(untimed_words("leave on Tuesday"), preview, true),
+            gate.next_partial(untimed_words("leave on Tuesday"), preview, true, 0),
             None
         );
         assert_eq!(
-            gate.next_partial(untimed_words(visible), preview, true),
+            gate.next_partial(untimed_words(visible), preview, true, 0),
             None
         );
         assert_eq!(
-            gate.next_partial(untimed_words("leave after lunch with"), preview, true),
+            gate.next_partial(untimed_words("leave after lunch with"), preview, true, 0),
             None
         );
     }
@@ -1495,7 +1533,7 @@ mod tests {
         gate.confirm(visible);
 
         assert_eq!(
-            gate.next_partial(untimed_words("between ideas and ideas"), visible, true),
+            gate.next_partial(untimed_words("between ideas and ideas"), visible, true, 0),
             Some(("a short break between ideas and".to_owned(), false))
         );
         assert_eq!(
@@ -1503,6 +1541,7 @@ mod tests {
                 untimed_words("between ideas and I say"),
                 "a short break between ideas and",
                 false,
+                0
             ),
             None
         );
@@ -1513,11 +1552,11 @@ mod tests {
         gate.confirm(visible);
         gate.confirm(visible);
         assert_eq!(
-            gate.next_partial(untimed_words(incoming), visible, true),
+            gate.next_partial(untimed_words(incoming), visible, true, 0),
             None
         );
         assert_eq!(
-            gate.next_partial(untimed_words(incoming), visible, false),
+            gate.next_partial(untimed_words(incoming), visible, false, 0),
             Some(("the answer was very very clear".to_owned(), false))
         );
     }
@@ -1535,19 +1574,25 @@ mod tests {
 
         let preview = words[2..limit + 2].join(" ");
         assert_eq!(
-            gate.next_partial(untimed_words(&words[..limit + 2].join(" ")), &visible, true),
+            gate.next_partial(
+                untimed_words(&words[..limit + 2].join(" ")),
+                &visible,
+                true,
+                0
+            ),
             Some((preview.clone(), false))
         );
         assert_eq!(
             gate.next_partial(
                 untimed_words(&words[..limit + 1].join(" ")),
                 &preview,
-                false
+                false,
+                0
             ),
             None
         );
         assert_eq!(
-            gate.next_partial(untimed_words(&words.join(" ")), &preview, true),
+            gate.next_partial(untimed_words(&words.join(" ")), &preview, true, 0),
             Some((words[3..].join(" "), false))
         );
     }
@@ -1580,23 +1625,23 @@ mod tests {
         let mut gate = PartialStabilityGate::default();
         let visible = "try it again";
         assert_eq!(
-            gate.next_partial(timed_words(visible, 0), "", false),
+            gate.next_partial(timed_words(visible, 0), "", false, 0),
             Some(("try".to_owned(), false))
         );
         assert_eq!(
-            gate.next_partial(timed_words(visible, 160), "try", false),
+            gate.next_partial(timed_words(visible, 160), "try", false, 0),
             Some((visible.to_owned(), true))
         );
         assert_eq!(
-            gate.next_partial(timed_words("it again", 3_200), visible, false),
+            gate.next_partial(timed_words("it again", 3_200), visible, false, 0),
             None
         );
         assert_eq!(
-            gate.next_partial(timed_words("it again", 12_800), visible, false),
+            gate.next_partial(timed_words("it again", 12_800), visible, false, 12_800),
             None
         );
         assert_eq!(
-            gate.next_partial(timed_words("it again", 12_960), visible, false),
+            gate.next_partial(timed_words("it again", 12_960), visible, false, 12_960),
             Some(("try it again it again".to_owned(), true))
         );
         assert_eq!(
@@ -1606,20 +1651,59 @@ mod tests {
     }
 
     #[test]
+    fn delayed_word_timestamps_do_not_duplicate_a_suffix_still_in_the_audio_window() {
+        let mut gate = PartialStabilityGate::default();
+        let visible = "blow up in your face";
+        gate.confirm_words(timed_words(visible, 0), 0);
+        gate.confirm_words(timed_words(visible, 0), 0);
+
+        let updated = "blow up in your face now";
+        assert_eq!(
+            gate.next_partial(timed_words(updated, 12_800), visible, false, 0),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(timed_words(updated, 12_800), visible, false, 0),
+            Some((updated.to_owned(), true))
+        );
+    }
+
+    #[test]
+    fn a_later_repeated_phrase_is_preserved_while_the_first_is_still_in_the_window() {
+        let mut gate = PartialStabilityGate::default();
+        let visible = "say it again";
+        gate.confirm_words(timed_words(visible, 0), 0);
+        gate.confirm_words(timed_words(visible, 0), 0);
+
+        let repeated = "it again louder";
+        assert_eq!(
+            gate.next_partial(timed_words(repeated, 9_600), visible, false, 0),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(timed_words(repeated, 9_600), visible, false, 0),
+            Some(("say it again it again louder".to_owned(), true))
+        );
+    }
+
+    #[test]
     fn adjacent_short_words_are_distinct_and_the_final_keeps_the_earlier_one() {
         let mut gate = PartialStabilityGate::default();
         let timed = |text, start| timed_words_with_duration(text, start, 800);
-        gate.confirm_words(timed("wait", 8_000));
-        gate.confirm_words(timed("wait", 8_000));
-        assert_eq!(gate.next_partial(timed("wait", 8_800), "wait", false), None);
+        gate.confirm_words(timed("wait", 8_000), 0);
+        gate.confirm_words(timed("wait", 8_000), 0);
         assert_eq!(
-            gate.next_partial(timed("wait", 8_800), "wait", false),
+            gate.next_partial(timed("wait", 8_800), "wait", false, 0),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(timed("wait", 8_800), "wait", false, 0),
             Some(("wait wait".to_owned(), true))
         );
 
         gate.clear();
-        gate.confirm_words(timed("I am here", 8_000));
-        gate.confirm_words(timed("I am here", 8_000));
+        gate.confirm_words(timed("I am here", 8_000), 0);
+        gate.confirm_words(timed("I am here", 8_000), 0);
         assert_eq!(
             gate.rolling_final(&timed("am here.", 8_800)),
             Some("I am here.".to_owned())
@@ -1634,11 +1718,11 @@ mod tests {
 
         let visible = "start here and keep";
         assert_eq!(
-            gate.next_partial(timed_words("and keep going", 6_400), visible, false),
+            gate.next_partial(timed_words("and keep going", 6_400), visible, false, 0),
             None
         );
         assert_eq!(
-            gate.next_partial(timed_words("and keep going", 6_560), visible, false),
+            gate.next_partial(timed_words("and keep going", 6_560), visible, false, 0),
             Some(("start here and keep going".to_owned(), false))
         );
         assert_eq!(
