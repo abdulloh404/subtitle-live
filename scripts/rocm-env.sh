@@ -19,6 +19,13 @@ fi
 subtitle_live_rocm_core="${SUBTITLE_LIVE_ROCM_CORE:-/opt/rocm/core}"
 subtitle_live_hip_gcc_dir="${SUBTITLE_LIVE_HIP_GCC_DIR:-/usr/lib/gcc/x86_64-linux-gnu/11}"
 
+if [ -x "$subtitle_live_rocm_core/bin/hipcc" ]; then
+  subtitle_live_hipcc="$(realpath -s -- "$subtitle_live_rocm_core/bin/hipcc")"
+  export CMAKE_C_COMPILER="${CMAKE_C_COMPILER:-$subtitle_live_hipcc}"
+  export CMAKE_CXX_COMPILER="${CMAKE_CXX_COMPILER:-$subtitle_live_hipcc}"
+  unset subtitle_live_hipcc
+fi
+
 case ":${CMAKE_PREFIX_PATH:-}:" in
   *":${subtitle_live_rocm_core}:"*) ;;
   *) export CMAKE_PREFIX_PATH="${subtitle_live_rocm_core}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}" ;;

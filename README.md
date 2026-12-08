@@ -508,6 +508,10 @@ incomplete. Install `amdrocm-core-sdk7.14` or the correct architecture-specific
 `amdrocm-core-dev7.14-*` package. Legacy ROCm users should use
 `SUBTITLE_LIVE_ROCM_CORE=/opt/rocm`.
 
+The helper passes the full path to `hipcc` from the selected ROCm root when
+available. If you switch to a different compiler path, clear Whisper's CMake
+build cache once before rebuilding.
+
 ### Bindgen cannot load `libclang`
 
 Set the directory containing the ROCm or system `libclang` shared library:
