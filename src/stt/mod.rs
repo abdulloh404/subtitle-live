@@ -39,8 +39,10 @@ const ENDPOINT_SILENCE_DURATION: Duration = Duration::from_millis(500);
 const SPEECH_PREROLL_DURATION: Duration = Duration::from_millis(160);
 // ไม่ส่งเสียงกระตุกสั้นมากเข้า Whisper และรอให้มีเนื้อเสียงพอสำหรับ partial แรก
 const MINIMUM_SPEECH_DURATION: Duration = Duration::from_millis(240);
-// บังคับปิด utterance ยาวเพื่อจำกัดเวลาประมวลผลรอบ Final และขนาดหน่วยความจำ
-const MAX_UTTERANCE_DURATION: Duration = Duration::from_secs(12);
+// จำกัด context ระหว่างเสียงพูดต่อเนื่องเพื่อให้ rolling window ทำงานได้โดยไม่ต้องปิด segment
+const MAX_CONFIRMED_CONTEXT_WORDS: usize = 64;
+// ให้ hypothesis ที่มี anchor ตรงกันแก้คำท้ายได้ในขอบเขตใกล้รอยต่อ
+const MAX_REVISED_TAIL_WORDS: usize = 2;
 // ระดับ RMS ต่ำกว่านี้ถือเป็นความเงียบและไม่ส่งเข้าโมเดล Whisper
 const SILENCE_RMS_THRESHOLD: f32 = 0.001;
 // เมื่อเปิดตัวกรองกิจกรรมเสียง จะใช้เกณฑ์ RMS สูงขึ้นเพื่อกันเสียงพลังงานต่ำก่อนถึง Whisper
@@ -82,7 +84,12 @@ pub enum TranscriptUpdate {
     /// สมมติฐานที่ยังแก้ไขได้เมื่อเสียงใหม่เข้ามา
     Partial { segment_id: u64, text: String },
     /// ข้อความที่นิ่งแล้วและใช้ปิดช่วงปัจจุบัน
-    Final { segment_id: u64, text: String },
+    Final {
+        segment_id: u64,
+        text: String,
+        /// ระบุว่าเสียงช่วงต้นเลื่อนออกจากหน้าต่างที่ใช้ถอดผลสุดท้ายแล้ว
+        is_rolling: bool,
+    },
 }
 
 /// ชนิดผลลัพธ์ของสมมติฐาน Whisper หนึ่งรอบ
@@ -479,12 +486,12 @@ struct ActiveStt {
     gpu_device: i32,
     /// ตัวอย่างเสียงล่าสุดไม่เกิน `window_samples` สำหรับหน้าต่างแบบเลื่อน
     rolling_audio: VecDeque<f32>,
+    /// มีตัวอย่างเสียงต้นช่วงที่พ้นหน้าต่างปัจจุบันแล้วหรือไม่
+    window_rolled: bool,
     /// จำนวนตัวอย่างสูงสุดที่ส่งเข้า Whisper ต่อหนึ่งรอบ
     window_samples: usize,
     /// จำนวนตัวอย่างใหม่ขั้นต่ำก่อนสร้างผลชั่วคราวครั้งถัดไป
     step_samples: usize,
-    /// เสียงทั้ง utterance ปัจจุบันสำหรับตรวจขีดจำกัดความยาวของ segment
-    utterance_audio: Vec<f32>,
     /// เสียงก่อนเริ่ม utterance เล็กน้อยเพื่อรักษาต้นคำที่อยู่ก่อน threshold
     pre_roll_audio: VecDeque<f32>,
     /// frame หลัง endpoint ที่รอเริ่ม segment ถัดไปโดยไม่ถูกรวมกับ Final ปัจจุบัน
@@ -497,15 +504,17 @@ struct ActiveStt {
     trailing_silence_samples: usize,
     /// เวลาเริ่มของเสียงใหม่ที่กำลังสะสมจนครบหนึ่ง partial interval
     pending_audio_started_at: Option<Instant>,
-    /// เวลา frame ล่าสุดที่ผ่านเกณฑ์กิจกรรมเสียง ใช้ปิดช่วงแม้ mixer หยุดส่ง frame เงียบ
+    /// เวลา frame ล่าสุดที่ผ่านเกณฑ์กิจกรรมเสียง
     last_speech_at: Option<Instant>,
+    /// เวลาที่ worker เริ่มตรวจพบว่าคิวเสียงว่างต่อเนื่อง
+    input_idle_since: Option<Instant>,
     /// ตัวนับการทิ้งข้อมูลล่าสุดที่เห็น ใช้ตรวจจับช่วงเสียงขาดตอน
     observed_dropped: u64,
     /// รหัสช่วงคำพูดปัจจุบัน เพิ่มเมื่อยืนยันผลหรือเสียงขาดตอน
     segment_id: u64,
     /// ยืนยันคำต่อเนื่องและสะสม context ก่อนส่งเป็น Partial
     partial_stability: PartialStabilityGate,
-    /// ผล Partial ที่ผ่าน stability gate ล่าสุด ใช้ fallback และป้องกัน event ซ้ำ
+    /// ผล Partial ล่าสุดที่ส่งออก ใช้ fallback และป้องกัน event ซ้ำ
     previous_partial: String,
     /// ระบุว่ากำลังสะสม utterance ซึ่งยังแก้ไขได้
     speech_active: bool,
@@ -521,6 +530,18 @@ struct PartialStabilityGate {
 }
 
 impl PartialStabilityGate {
+    /// แสดงคำแรกระหว่างรอยืนยัน hypothesis แล้วให้ stability gate ดูแลผลถัดไป
+    fn next_partial(&mut self, hypothesis: &str, previous_partial: &str) -> Option<String> {
+        let text = match self.confirm(hypothesis) {
+            Some(confirmed) => confirmed,
+            None if previous_partial.is_empty() => {
+                normalize_partial_hypothesis_text(hypothesis.split_whitespace().next()?)
+            }
+            None => return None,
+        };
+        (!text.is_empty() && text != previous_partial).then_some(text)
+    }
+
     /// คืน confirmed context ที่ต่อจากรอบก่อน และเก็บ hypothesis ใหม่ไว้เทียบรอบถัดไป
     fn confirm(&mut self, hypothesis: &str) -> Option<String> {
         let incoming = hypothesis
@@ -543,16 +564,27 @@ impl PartialStabilityGate {
         }
 
         let confirmed = current[current_start..current_start + confirmed_words].to_vec();
-        if self.confirmed_context.is_empty() {
-            self.confirmed_context = confirmed;
-        } else if !confirmed_run_is_contained(&self.confirmed_context, &confirmed) {
-            let append_start = confirmed_context_append_start(&self.confirmed_context, &confirmed)
-                .unwrap_or_default();
-            self.confirmed_context
-                .extend(confirmed[append_start..].iter().cloned());
+        let context = &mut self.confirmed_context;
+        if context.is_empty() {
+            *context = confirmed;
+        } else if !confirmed_run_is_contained(context, &confirmed) {
+            let append_start =
+                if let Some(start) = confirmed_context_append_start(context, &confirmed) {
+                    start
+                } else if let Some((retained, overlap)) =
+                    confirmed_context_tail_revision(context, &confirmed)
+                {
+                    context.truncate(retained);
+                    overlap
+                } else {
+                    0
+                };
+            context.extend(confirmed[append_start..].iter().cloned());
         }
+        let excess = context.len().saturating_sub(MAX_CONFIRMED_CONTEXT_WORDS);
+        context.drain(..excess);
 
-        Some(self.confirmed_context.join(" "))
+        Some(context.join(" "))
     }
 
     /// ล้าง candidate และ confirmed context เมื่อจบ segment หรือเกิด audio discontinuity
@@ -611,9 +643,9 @@ impl ActiveStt {
             gpu_backend_requested,
             gpu_device,
             rolling_audio: VecDeque::with_capacity(window_samples),
+            window_rolled: false,
             window_samples,
             step_samples,
-            utterance_audio: Vec::with_capacity(duration_to_samples(MAX_UTTERANCE_DURATION)),
             pre_roll_audio: VecDeque::with_capacity(duration_to_samples(SPEECH_PREROLL_DURATION)),
             deferred_audio: VecDeque::new(),
             samples_since_partial: 0,
@@ -621,6 +653,7 @@ impl ActiveStt {
             trailing_silence_samples: 0,
             pending_audio_started_at: None,
             last_speech_at: None,
+            input_idle_since: None,
             observed_dropped,
             segment_id: 1,
             partial_stability: PartialStabilityGate::default(),
@@ -668,12 +701,22 @@ impl ActiveStt {
             );
         }
         let endpoint_silence_samples = duration_to_samples(ENDPOINT_SILENCE_DURATION);
-        let max_utterance_samples = duration_to_samples(MAX_UTTERANCE_DURATION);
         let mut heard_speech = false;
         let mut processed_audio = false;
         let mut endpoint_reached = false;
         while let Some(chunk) = chunks.pop_front() {
+            let minimum_rms = if self.config.vad_enabled {
+                if self.speech_active {
+                    VAD_CONTINUE_RMS_THRESHOLD
+                } else {
+                    VAD_RMS_THRESHOLD
+                }
+            } else {
+                SILENCE_RMS_THRESHOLD
+            };
+            let chunk_is_speech = has_audible_signal(&chunk.samples, minimum_rms);
             if self.speech_active
+                && !chunk_is_speech
                 && self.last_speech_at.is_some_and(|last_speech_at| {
                     chunk.captured_at.saturating_duration_since(last_speech_at)
                         >= ENDPOINT_SILENCE_DURATION
@@ -686,16 +729,6 @@ impl ActiveStt {
             }
             processed_audio = true;
 
-            let minimum_rms = if self.config.vad_enabled {
-                if self.speech_active {
-                    VAD_CONTINUE_RMS_THRESHOLD
-                } else {
-                    VAD_RMS_THRESHOLD
-                }
-            } else {
-                SILENCE_RMS_THRESHOLD
-            };
-            let chunk_is_speech = has_audible_signal(&chunk.samples, minimum_rms);
             if !self.speech_active {
                 self.pre_roll_audio.extend(chunk.samples.iter().copied());
                 let pre_roll_samples = duration_to_samples(SPEECH_PREROLL_DURATION);
@@ -714,7 +747,6 @@ impl ActiveStt {
                     .samples_since_partial
                     .saturating_add(starting_audio.len());
                 self.rolling_audio.extend(starting_audio.iter().copied());
-                self.utterance_audio.extend_from_slice(&starting_audio);
                 heard_speech = true;
                 self.speech_samples = self.speech_samples.saturating_add(chunk.samples.len());
                 self.last_speech_at = Some(chunk.captured_at);
@@ -727,7 +759,6 @@ impl ActiveStt {
                 .samples_since_partial
                 .saturating_add(chunk.samples.len());
             self.rolling_audio.extend(chunk.samples.iter().copied());
-            self.utterance_audio.extend_from_slice(&chunk.samples);
             if chunk_is_speech {
                 heard_speech = true;
                 self.speech_samples = self.speech_samples.saturating_add(chunk.samples.len());
@@ -738,14 +769,13 @@ impl ActiveStt {
                     .trailing_silence_samples
                     .saturating_add(chunk.samples.len());
             }
-            if self.trailing_silence_samples >= endpoint_silence_samples
-                || self.utterance_audio.len() >= max_utterance_samples
-            {
+            if self.trailing_silence_samples >= endpoint_silence_samples {
                 endpoint_reached = true;
                 self.deferred_audio.append(&mut chunks);
                 break;
             }
         }
+        self.window_rolled |= self.rolling_audio.len() > self.window_samples;
         while self.rolling_audio.len() > self.window_samples {
             self.rolling_audio.pop_front();
         }
@@ -754,17 +784,17 @@ impl ActiveStt {
             return Ok(None);
         }
 
-        let silence_deadline_reached = endpoint_reached
-            || self.trailing_silence_samples >= endpoint_silence_samples
-            || (!processed_audio
-                && input_drain_succeeded
-                && self.deferred_audio.is_empty()
-                && self.last_speech_at.is_some_and(|last_speech_at| {
-                    Instant::now().saturating_duration_since(last_speech_at)
-                        >= ENDPOINT_SILENCE_DURATION
-                }));
-        let forced_endpoint = self.utterance_audio.len() >= max_utterance_samples;
-        let final_inference = silence_deadline_reached || forced_endpoint;
+        let input_idle =
+            !processed_audio && input_drain_succeeded && self.deferred_audio.is_empty();
+        let input_idle_timed_out = if input_idle {
+            let now = Instant::now();
+            now.saturating_duration_since(*self.input_idle_since.get_or_insert(now))
+                >= ENDPOINT_SILENCE_DURATION
+        } else {
+            self.input_idle_since = None;
+            false
+        };
+        let final_inference = endpoint_reached || input_idle_timed_out;
         let enough_speech = self.speech_samples >= duration_to_samples(MINIMUM_SPEECH_DURATION);
 
         if final_inference && !enough_speech {
@@ -860,7 +890,7 @@ impl ActiveStt {
         }))
     }
 
-    /// สร้าง Partial จากคำที่ stability gate ยืนยัน หรือสร้าง Final ตาม endpoint
+    /// สร้าง Partial ระหว่างพูด หรือสร้าง Final ตาม endpoint
     fn make_update(
         &mut self,
         hypothesis: String,
@@ -872,30 +902,30 @@ impl ActiveStt {
             return Some(TranscriptUpdate::Final {
                 segment_id: self.segment_id,
                 text,
+                is_rolling: self.window_rolled,
             });
         }
-        let hypothesis = self.partial_stability.confirm(&hypothesis)?;
-        if hypothesis == self.previous_partial {
-            None
-        } else {
-            self.previous_partial.clone_from(&hypothesis);
-            Some(TranscriptUpdate::Partial {
-                segment_id: self.segment_id,
-                text: hypothesis,
-            })
-        }
+        let text = self
+            .partial_stability
+            .next_partial(&hypothesis, &self.previous_partial)?;
+        self.previous_partial.clone_from(&text);
+        Some(TranscriptUpdate::Partial {
+            segment_id: self.segment_id,
+            text,
+        })
     }
 
     /// ล้างเฉพาะบัฟเฟอร์เสียง แต่คงรหัสช่วงและโมเดลที่โหลดไว้
     fn reset_audio(&mut self) {
         self.rolling_audio.clear();
-        self.utterance_audio.clear();
+        self.window_rolled = false;
         self.pre_roll_audio.clear();
         self.samples_since_partial = 0;
         self.speech_samples = 0;
         self.trailing_silence_samples = 0;
         self.pending_audio_started_at = None;
         self.last_speech_at = None;
+        self.input_idle_since = None;
         self.partial_stability.clear();
         self.previous_partial.clear();
         self.speech_active = false;
@@ -967,6 +997,28 @@ fn confirmed_context_append_start(previous: &[String], incoming: &[String]) -> O
         }
     }
     best.map(|(_, append_start)| append_start)
+}
+
+/// หา anchor อย่างน้อยสองคำก่อนส่วนท้ายที่ hypothesis ใหม่แก้
+fn confirmed_context_tail_revision(
+    previous: &[String],
+    incoming: &[String],
+) -> Option<(usize, usize)> {
+    let mut best = None;
+    for replaced in 1..=MAX_REVISED_TAIL_WORDS.min(previous.len()) {
+        let retained = previous.len() - replaced;
+        let maximum = retained.min(incoming.len().saturating_sub(1));
+        if let Some(overlap) = (2..=maximum).rev().find(|&length| {
+            previous[retained - length..retained]
+                .iter()
+                .zip(incoming)
+                .all(|(left, right)| stability_words_equal(left, right))
+        }) && best.is_none_or(|(_, best_overlap)| overlap > best_overlap)
+        {
+            best = Some((retained, overlap));
+        }
+    }
+    best
 }
 
 /// เทียบคำสำหรับ stability gate โดยไม่ให้ตัวพิมพ์หรือวรรคตอนรอบคำสร้างผลต่างเทียม
@@ -1109,8 +1161,8 @@ fn normalize_partial_hypothesis_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        PartialStabilityGate, final_hypothesis_or_previous, normalize_hypothesis_text,
-        normalize_partial_hypothesis_text, spawn_service,
+        MAX_CONFIRMED_CONTEXT_WORDS, PartialStabilityGate, final_hypothesis_or_previous,
+        normalize_hypothesis_text, normalize_partial_hypothesis_text, spawn_service,
     };
     use crate::audio::LatestQueue;
 
@@ -1160,6 +1212,18 @@ mod tests {
         assert_eq!(
             gate.confirm("speaking I couldn't"),
             Some("speaking I couldn't".to_owned())
+        );
+    }
+
+    #[test]
+    fn first_word_is_visible_before_later_hypotheses_are_confirmed() {
+        let mut gate = PartialStabilityGate::default();
+
+        assert_eq!(gate.next_partial("We should go", ""), Some("We".to_owned()));
+        assert_eq!(gate.next_partial("We might leave", "We"), None);
+        assert_eq!(
+            gate.next_partial("We might leave", "We"),
+            Some("We might leave".to_owned())
         );
     }
 
@@ -1220,6 +1284,37 @@ mod tests {
             gate.confirm("people especially in fast casual"),
             Some("people especially and fast casual".to_owned())
         );
+    }
+
+    #[test]
+    fn shifted_revision_replaces_the_old_tail_without_repeating_shared_words() {
+        let mut gate = PartialStabilityGate::default();
+
+        assert_eq!(gate.confirm("we can see it here"), None);
+        assert_eq!(
+            gate.confirm("we can see it here"),
+            Some("we can see it here".to_owned())
+        );
+        assert_eq!(
+            gate.confirm("see it there and then"),
+            Some("we can see it here".to_owned())
+        );
+        assert_eq!(
+            gate.confirm("see it there and then"),
+            Some("we can see it there and then".to_owned())
+        );
+    }
+
+    #[test]
+    fn continuous_speech_retains_only_recent_confirmed_words() {
+        let mut gate = PartialStabilityGate::default();
+        let words = (0..=MAX_CONFIRMED_CONTEXT_WORDS)
+            .map(|index| format!("word{index}"))
+            .collect::<Vec<_>>();
+        let hypothesis = words.join(" ");
+
+        assert_eq!(gate.confirm(&hypothesis), None);
+        assert_eq!(gate.confirm(&hypothesis), Some(words[1..].join(" ")));
     }
 
     #[test]

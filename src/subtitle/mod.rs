@@ -60,9 +60,13 @@ impl TranscriptReconciler {
                 }
                 self.apply_partial(*segment_id, incoming);
             }
-            TranscriptUpdate::Final { segment_id, text } => {
+            TranscriptUpdate::Final {
+                segment_id,
+                text,
+                is_rolling,
+            } => {
                 let incoming = words(text);
-                self.apply_final(*segment_id, incoming);
+                self.apply_final(*segment_id, incoming, *is_rolling);
             }
         }
         self.refresh_presentation();
@@ -118,7 +122,7 @@ impl TranscriptReconciler {
     }
 
     /// ปิดช่วงปัจจุบันและ commit ผลยืนยันเพียงครั้งเดียวตามรหัส segment
-    fn apply_final(&mut self, segment_id: u64, incoming: Vec<String>) {
+    fn apply_final(&mut self, segment_id: u64, incoming: Vec<String>, is_rolling: bool) {
         if self
             .last_final_segment_id
             .is_some_and(|finalized| segment_id <= finalized)
@@ -146,7 +150,7 @@ impl TranscriptReconciler {
                     &self.draft,
                     &incoming,
                     false,
-                    true,
+                    is_rolling,
                 );
                 segment.extend(tail);
                 segment
@@ -173,6 +177,7 @@ impl TranscriptReconciler {
         self.active_prefix = hypothesis[..stable_end].to_vec();
         self.draft = hypothesis[stable_end..].to_vec();
         trim_front(&mut self.active_prefix, self.max_presentation_words);
+        trim_front(&mut self.draft, self.max_presentation_words);
     }
 
     /// เพิ่มเฉพาะประโยคที่ปิดใหม่จาก mutable tail โดยไม่แก้ active prefix เดิม
@@ -182,6 +187,7 @@ impl TranscriptReconciler {
             .extend(tail[..stable_end].iter().cloned());
         self.draft = tail[stable_end..].to_vec();
         trim_front(&mut self.active_prefix, self.max_presentation_words);
+        trim_front(&mut self.draft, self.max_presentation_words);
     }
 
     /// เก็บสมมติฐานที่ดีที่สุดเมื่อ segment เปลี่ยนก่อน Whisper ส่ง Final
@@ -221,7 +227,7 @@ fn reconcile_mutable_tail(
     draft: &[String],
     incoming: &[String],
     preserve_prefix_shrink: bool,
-    preserve_unaligned_shrink: bool,
+    preserve_shifted_prefix: bool,
 ) -> Vec<String> {
     if !stable.is_empty() {
         let stable_prefix = common_prefix_len(stable, incoming);
@@ -241,6 +247,10 @@ fn reconcile_mutable_tail(
         // Final ที่เริ่มเหมือน stable sentence แล้วแก้คำภายในเป็นฉบับของประโยคเดิม
         // จึงตัดประโยคนั้นออกและรับเฉพาะประโยคใหม่ที่ตามมา
         if !preserve_prefix_shrink && stable_prefix >= MIN_ROLLING_OVERLAP_WORDS {
+            // ถ้าผลยืนยันตรงกับต้น draft มากกว่า แสดงว่า window เลื่อนมาถึงช่วงที่ยังแก้ได้
+            if common_prefix_len(draft, incoming) > stable_prefix {
+                return incoming.to_vec();
+            }
             let tail_start = incoming
                 .iter()
                 .position(|word| is_sentence_boundary_word(word))
@@ -284,24 +294,25 @@ fn reconcile_mutable_tail(
     // `... consistent with creation` -> `consistent with creating` ทำให้ suffix
     // ไม่ตรงทั้งหมด หา prefix ของผลใหม่ภายใน draft เดิมเพื่อรักษาคำที่เลื่อนพ้นจอ
     if let Some(start) = shifted_window_start(draft, incoming) {
-        if preserve_prefix_shrink {
+        if preserve_shifted_prefix {
             let mut merged = draft[..start].to_vec();
             merged.extend(incoming.iter().cloned());
             return merged;
         }
 
-        // Final ที่ตรงกับช่วงกลางของ draft เป็นผลแทนที่ทั้งช่วง จึงไม่เก็บ
-        // prefix ชั่วคราวซึ่ง Final ไม่ได้ยืนยัน
+        // เมื่อ Final ยังครอบคลุมทั้งช่วง ให้ใช้ข้อความใหม่แทน draft เดิม
         return incoming.to_vec();
     }
 
-    if let Some(start) = aligned_draft_start(draft, incoming) {
+    if let Some(start) = aligned_draft_start(draft, incoming)
+        && (start == 0 || !stable.is_empty() || draft.len() > 1)
+    {
         return incoming[start..].to_vec();
     }
 
     // ผลที่สั้นกว่าแต่หาแนวต่อไม่ได้ยังไม่มีหลักฐานพอให้ลบคำเดิม โดยเฉพาะเมื่อ
     // rolling window เลื่อนต้นประโยคออกไปหรือ Whisper เปลี่ยนรูปประโยคชั่วคราว
-    if preserve_unaligned_shrink && incoming.len() < draft.len() {
+    if incoming.len() < draft.len() {
         return draft.to_vec();
     }
 
@@ -447,7 +458,13 @@ pub(crate) struct CaptionLineBuffer {
 
 impl CaptionLineBuffer {
     /// อัปเดตคิวบรรทัด โดยผู้เรียกเป็นผู้วัดว่าข้อความหนึ่งบรรทัดพอดีกับความกว้างหรือไม่
-    pub(crate) fn update<F>(&mut self, text: &str, max_lines: u32, mut fits: F) -> String
+    pub(crate) fn update<F>(
+        &mut self,
+        text: &str,
+        max_lines: u32,
+        mut fits: F,
+        is_final: bool,
+    ) -> String
     where
         F: FnMut(&str) -> bool,
     {
@@ -458,32 +475,42 @@ impl CaptionLineBuffer {
 
         if !self.previous_words.is_empty() {
             let common_prefix = common_prefix_len(&self.previous_words, &incoming);
-            let mut history_aligned = common_prefix > 0;
-            if common_prefix == 0 {
-                let shifted_overlap = longest_word_overlap(&self.previous_words, &incoming);
-                if shifted_overlap >= 3 && shifted_overlap < self.previous_words.len() {
-                    history_aligned = true;
-                    let removed_prefix = self.previous_words.len() - shifted_overlap;
-                    if removed_prefix > self.active_start {
-                        // คำที่หลุดจาก source ยังอยู่บนบรรทัดปัจจุบัน จึงรักษาไว้และต่อเฉพาะ suffix ใหม่
-                        let mut stabilized = self.previous_words.clone();
-                        stabilized.extend(incoming[shifted_overlap..].iter().cloned());
-                        incoming = stabilized;
+            let previous_len = self.previous_words.len();
+            let shifted_overlap = if common_prefix < previous_len.min(incoming.len()) {
+                longest_word_overlap(&self.previous_words, &incoming)
+            } else {
+                0
+            };
+            if shifted_overlap >= 3
+                && shifted_overlap > common_prefix
+                && shifted_overlap < previous_len
+            {
+                let removed_prefix = previous_len - shifted_overlap;
+                if removed_prefix > self.active_start {
+                    // คำที่หลุดจาก source ยังอยู่บนบรรทัดปัจจุบัน ให้ Final แก้ส่วนที่ซ้อนได้
+                    let (keep, append_start) = if is_final {
+                        (removed_prefix, 0)
                     } else {
-                        self.active_start -= removed_prefix;
-                    }
+                        (previous_len, shifted_overlap)
+                    };
+                    let mut stabilized = self.previous_words[..keep].to_vec();
+                    stabilized.extend(incoming[append_start..].iter().cloned());
+                    incoming = stabilized;
+                } else {
+                    self.active_start -= removed_prefix;
                 }
-            }
-
-            // ผลที่สั้นลงแต่ยังอยู่ในหน้าต่างเดิมต้องไม่ดึงคำที่ผู้ใช้อ่านแล้วออกจากจอ
-            if history_aligned && incoming.len() < self.previous_words.len() {
+            } else if !is_final && common_prefix > 0 && incoming.len() < previous_len {
                 return self.presentation(max_lines);
             }
         }
 
+        if is_final {
+            self.rewind_changed_lines(&mut incoming);
+        }
+
         // ผลชั่วคราวที่สั้นถอยข้ามบรรทัดที่ปิดแล้วต้องไม่ดึงบรรทัดเก่ากลับลงมา
         if incoming.len() < self.active_start
-            || (incoming.len() == self.active_start && !self.active_line.is_empty())
+            || (!is_final && incoming.len() == self.active_start && !self.active_line.is_empty())
         {
             return self.presentation(max_lines);
         }
@@ -503,6 +530,34 @@ impl CaptionLineBuffer {
             self.committed_lines.pop_front();
         }
         self.presentation(max_lines)
+    }
+
+    /// ย้อนถึงบรรทัดแรกที่ Final แก้ เพื่อจัดส่วนที่แก้ใหม่และเก็บประวัติก่อนหน้าที่เลื่อนพ้น source
+    fn rewind_changed_lines(&mut self, incoming: &mut Vec<String>) {
+        let retained_words = self.committed_lines.iter().map(Vec::len).sum::<usize>();
+        let retained_start = self.active_start.saturating_sub(retained_words);
+        let retained_history = retained_words.saturating_sub(self.active_start);
+        let unchanged_end = retained_start.min(incoming.len())
+            + self
+                .committed_lines
+                .iter()
+                .flatten()
+                .skip(retained_history)
+                .zip(incoming.iter().skip(retained_start))
+                .take_while(|(previous, current)| previous == current)
+                .count();
+        while self.active_start > unchanged_end {
+            let Some(line) = self.committed_lines.pop_back() else {
+                self.active_start = 0;
+                break;
+            };
+            let line_len = line.len();
+            let history_words = line_len.saturating_sub(self.active_start);
+            if history_words > 0 {
+                drop(incoming.splice(..0, line.into_iter().take(history_words)));
+            }
+            self.active_start = self.active_start.saturating_sub(line_len);
+        }
     }
 
     /// ล้างขอบเขตบรรทัดเมื่อซ่อน overlay หรือเปลี่ยนรูปแบบที่มีผลต่อความกว้าง
@@ -572,6 +627,16 @@ mod tests {
 
         assert_eq!(reconciler.presentation_text(), "I think they might stay");
         assert_eq!(reconciler.stable_word_count(), 0);
+    }
+
+    #[test]
+    fn a_single_word_preview_does_not_trim_the_confirmed_hypothesis() {
+        let mut reconciler = TranscriptReconciler::default();
+
+        partial(&mut reconciler, 1, "can");
+        partial(&mut reconciler, 1, "we can leave");
+
+        assert_eq!(reconciler.presentation_text(), "we can leave");
     }
 
     #[test]
@@ -729,6 +794,20 @@ mod tests {
         final_update(&mut reconciler, 1, "I really should leave");
 
         assert_eq!(reconciler.presentation_text(), "I really should leave");
+    }
+
+    #[test]
+    fn a_rolling_final_keeps_speech_outside_the_audio_window() {
+        let mut reconciler = TranscriptReconciler::default();
+
+        partial(&mut reconciler, 1, "we can see it here");
+        reconciler.apply(&TranscriptUpdate::Final {
+            segment_id: 1,
+            text: "see it there".to_owned(),
+            is_rolling: true,
+        });
+
+        assert_eq!(reconciler.presentation_text(), "we can see it there");
     }
 
     #[test]
@@ -915,6 +994,23 @@ mod tests {
     }
 
     #[test]
+    fn final_prefers_the_draft_over_a_shared_stable_sentence_prefix() {
+        let mut reconciler = TranscriptReconciler::default();
+
+        partial(
+            &mut reconciler,
+            1,
+            "We can pause here. We can try another way",
+        );
+        final_update(&mut reconciler, 1, "We can try another way.");
+
+        assert_eq!(
+            reconciler.presentation_text(),
+            "We can pause here. We can try another way."
+        );
+    }
+
+    #[test]
     fn ambiguous_final_preserves_all_incoming_sentences_after_the_stable_prefix() {
         let mut reconciler = TranscriptReconciler::default();
 
@@ -1014,6 +1110,18 @@ mod tests {
         partial(&mut reconciler, 2, "four five six");
 
         assert_eq!(reconciler.presentation_text(), "two three four five six");
+    }
+
+    #[test]
+    fn continuous_speech_keeps_only_the_latest_draft_words() {
+        let mut reconciler = TranscriptReconciler::new(3);
+
+        partial(&mut reconciler, 1, "one two three four");
+        assert_eq!(reconciler.draft.len(), 3);
+
+        partial(&mut reconciler, 1, "three four five");
+        assert_eq!(reconciler.draft.len(), 3);
+        assert_eq!(reconciler.presentation_text(), "three four five");
     }
 
     #[test]
@@ -1144,6 +1252,69 @@ mod tests {
     }
 
     #[test]
+    fn a_shorter_final_removes_a_visible_duplicate() {
+        let mut buffer = CaptionLineBuffer::default();
+        assert_eq!(
+            caption(&mut buffer, "I know I know", 2, 6),
+            "I know\nI know"
+        );
+
+        assert_eq!(
+            buffer.update("I know", 2, |line| line.len() <= 6, true),
+            "I know"
+        );
+    }
+
+    #[test]
+    fn a_final_rewrites_stale_closed_lines_even_after_the_partial_matches_it() {
+        let mut buffer = CaptionLineBuffer::default();
+        caption(&mut buffer, "one three four", 3, 9);
+        caption(&mut buffer, "one two three four", 3, 9);
+
+        assert_eq!(
+            buffer.update("one two three four", 3, |line| line.len() <= 9, true),
+            "one two\nthree\nfour"
+        );
+    }
+
+    #[test]
+    fn a_final_correction_keeps_committed_words_outside_the_source_window() {
+        let mut buffer = CaptionLineBuffer::default();
+        caption(&mut buffer, "one two three four five", 2, 13);
+        caption(&mut buffer, "two three four five six", 2, 13);
+
+        assert_eq!(
+            buffer.update("two trees four five six", 2, |line| line.len() <= 13, true),
+            "one two trees\nfour five six"
+        );
+    }
+
+    #[test]
+    fn a_short_final_remains_visible_after_old_lines_were_evicted() {
+        let mut buffer = CaptionLineBuffer::default();
+        caption(
+            &mut buffer,
+            "one two three four five six seven eight nine ten eleven twelve",
+            2,
+            1,
+        );
+
+        let final_caption = buffer.update("one", 2, |line| line.len() <= 1, true);
+        assert_eq!(final_caption, "one");
+    }
+
+    #[test]
+    fn a_shifted_caption_can_extend_past_an_incidental_common_prefix() {
+        let mut buffer = CaptionLineBuffer::default();
+        caption(&mut buffer, "I said I really know", 2, 100);
+
+        assert_eq!(
+            caption(&mut buffer, "I really know why", 2, 100),
+            "I said I really know why"
+        );
+    }
+
+    #[test]
     fn punctuation_does_not_cut_a_line_before_the_width_limit() {
         let mut buffer = CaptionLineBuffer::default();
 
@@ -1159,9 +1330,12 @@ mod tests {
         max_lines: u32,
         maximum_characters: usize,
     ) -> String {
-        buffer.update(text, max_lines, |candidate| {
-            candidate.chars().count() <= maximum_characters
-        })
+        buffer.update(
+            text,
+            max_lines,
+            |candidate| candidate.chars().count() <= maximum_characters,
+            false,
+        )
     }
 
     fn partial(reconciler: &mut TranscriptReconciler, segment_id: u64, text: &str) {
@@ -1175,6 +1349,7 @@ mod tests {
         reconciler.apply(&TranscriptUpdate::Final {
             segment_id,
             text: text.to_owned(),
+            is_rolling: false,
         });
     }
 }

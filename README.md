@@ -375,7 +375,9 @@ features; a single binary cannot contain both GPU backends.
      streams.
 5. Open **General** and enable **Live Subtitles**.
 6. Use **Subtitle** to choose the display, position, alignment, size, width,
-   opacity, and line count.
+   opacity, and line count. With desktop animations enabled, new subtitle words
+   appear in sequence. The first word appears immediately, and the rest of each
+   update appears within about 240 ms.
 7. Use **Performance** to inspect pipeline state, the latest error, audio-buffer
    delay, Whisper inference time, end-to-end delay, and dropped frames.
 8. Disable **Live Subtitles** or use **Stop Subtitles** from the tray when done.
