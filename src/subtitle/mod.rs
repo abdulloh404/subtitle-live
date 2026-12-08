@@ -53,20 +53,25 @@ impl TranscriptReconciler {
     pub fn apply(&mut self, update: &TranscriptUpdate) -> bool {
         let before = self.presentation.clone();
         match update {
-            TranscriptUpdate::Partial { segment_id, text } => {
+            TranscriptUpdate::Partial {
+                segment_id,
+                text,
+                is_aligned,
+            } => {
                 let incoming = words(text);
                 if incoming.is_empty() {
                     return false;
                 }
-                self.apply_partial(*segment_id, incoming);
+                self.apply_partial(*segment_id, incoming, *is_aligned);
             }
             TranscriptUpdate::Final {
                 segment_id,
                 text,
                 is_rolling,
+                is_aligned,
             } => {
                 let incoming = words(text);
-                self.apply_final(*segment_id, incoming, *is_rolling);
+                self.apply_final(*segment_id, incoming, *is_rolling, *is_aligned);
             }
         }
         self.refresh_presentation();
@@ -99,7 +104,7 @@ impl TranscriptReconciler {
     }
 
     /// เก็บผลชั่วคราวล่าสุดเป็น draft ทั้งก้อนโดยไม่ยืนยันคำนำหน้าก่อนเวลา
-    fn apply_partial(&mut self, segment_id: u64, incoming: Vec<String>) {
+    fn apply_partial(&mut self, segment_id: u64, incoming: Vec<String>, is_aligned: bool) {
         if self
             .last_final_segment_id
             .is_some_and(|finalized| segment_id <= finalized)
@@ -117,12 +122,23 @@ impl TranscriptReconciler {
             return;
         }
 
+        if is_aligned {
+            self.set_active_hypothesis(incoming);
+            return;
+        }
+
         let tail = reconcile_mutable_tail(&self.active_prefix, &self.draft, &incoming, true, true);
         self.set_active_tail(tail);
     }
 
     /// ปิดช่วงปัจจุบันและ commit ผลยืนยันเพียงครั้งเดียวตามรหัส segment
-    fn apply_final(&mut self, segment_id: u64, incoming: Vec<String>, is_rolling: bool) {
+    fn apply_final(
+        &mut self,
+        segment_id: u64,
+        incoming: Vec<String>,
+        is_rolling: bool,
+        is_aligned: bool,
+    ) {
         if self
             .last_final_segment_id
             .is_some_and(|finalized| segment_id <= finalized)
@@ -143,6 +159,8 @@ impl TranscriptReconciler {
                 let mut fallback = self.active_prefix.clone();
                 fallback.extend(self.draft.iter().cloned());
                 fallback
+            } else if is_aligned {
+                incoming
             } else {
                 let mut segment = self.active_prefix.clone();
                 let tail = reconcile_mutable_tail(
@@ -248,7 +266,10 @@ fn reconcile_mutable_tail(
         // จึงตัดประโยคนั้นออกและรับเฉพาะประโยคใหม่ที่ตามมา
         if !preserve_prefix_shrink && stable_prefix >= MIN_ROLLING_OVERLAP_WORDS {
             // ถ้าผลยืนยันตรงกับต้น draft มากกว่า แสดงว่า window เลื่อนมาถึงช่วงที่ยังแก้ได้
-            if common_prefix_len(draft, incoming) > stable_prefix {
+            let draft_prefix = common_prefix_len(draft, incoming);
+            if draft_prefix > stable_prefix
+                || (preserve_shifted_prefix && draft_prefix == stable_prefix)
+            {
                 return incoming.to_vec();
             }
             let tail_start = incoming
@@ -805,9 +826,61 @@ mod tests {
             segment_id: 1,
             text: "see it there".to_owned(),
             is_rolling: true,
+            is_aligned: false,
         });
 
         assert_eq!(reconciler.presentation_text(), "we can see it there");
+    }
+
+    #[test]
+    fn an_aligned_snapshot_replaces_the_active_text_without_merging_it_again() {
+        let mut reconciler = TranscriptReconciler::default();
+        partial(&mut reconciler, 1, "please open the window");
+
+        reconciler.apply(&TranscriptUpdate::Partial {
+            segment_id: 1,
+            text: "open the window and then please open the window".to_owned(),
+            is_aligned: true,
+        });
+        reconciler.apply(&TranscriptUpdate::Final {
+            segment_id: 1,
+            text: "open the window and then please open the window.".to_owned(),
+            is_rolling: true,
+            is_aligned: true,
+        });
+
+        assert_eq!(
+            reconciler.presentation_text(),
+            "open the window and then please open the window."
+        );
+    }
+
+    #[test]
+    fn an_aligned_update_still_obeys_segment_order() {
+        let mut reconciler = TranscriptReconciler::default();
+        reconciler.apply(&TranscriptUpdate::Partial {
+            segment_id: 2,
+            text: "new caption".to_owned(),
+            is_aligned: true,
+        });
+        partial(&mut reconciler, 1, "stale caption");
+        assert_eq!(reconciler.presentation_text(), "new caption");
+    }
+
+    #[test]
+    fn ambiguous_rolling_final_keeps_the_sentence_at_the_draft_boundary() {
+        let mut reconciler = TranscriptReconciler::default();
+        partial(&mut reconciler, 1, "We can pause here. We can try");
+        reconciler.apply(&TranscriptUpdate::Final {
+            segment_id: 1,
+            text: "We can do something different.".to_owned(),
+            is_rolling: true,
+            is_aligned: false,
+        });
+        assert_eq!(
+            reconciler.presentation_text(),
+            "We can pause here. We can do something different."
+        );
     }
 
     #[test]
@@ -1164,6 +1237,7 @@ mod tests {
         assert!(!reconciler.apply(&TranscriptUpdate::Partial {
             segment_id: 1,
             text: "[blank_audio]".to_owned(),
+            is_aligned: false,
         }));
         assert_eq!(reconciler.presentation_text(), "Speech remains visible");
 
@@ -1342,6 +1416,7 @@ mod tests {
         reconciler.apply(&TranscriptUpdate::Partial {
             segment_id,
             text: text.to_owned(),
+            is_aligned: false,
         });
     }
 
@@ -1350,6 +1425,7 @@ mod tests {
             segment_id,
             text: text.to_owned(),
             is_rolling: false,
+            is_aligned: false,
         });
     }
 }

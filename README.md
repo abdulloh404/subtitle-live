@@ -380,12 +380,18 @@ features; a single binary cannot contain both GPU backends.
    update appears within about 240 ms.
 7. Use **Performance** to inspect pipeline state, the latest error, audio-buffer
    delay, Whisper inference time, end-to-end delay, and dropped frames.
+   With `RUST_LOG=warn,subtitle_live::runtime=trace`, the log field
+   `overlay_delivery_us` measures subtitle frame submission to first paint.
 8. Disable **Live Subtitles** or use **Stop Subtitles** from the tray when done.
    Use **Quit** from the tray to terminate the application completely.
 
 Closing the settings window either hides the window or quits the application,
 depending on **Keep Running When Closed**. Clicking the tray icon reopens the
 settings window when tray integration is available.
+
+During continuous speech, the recognizer can show a few provisional words
+when they match the end of the previous caption. Later results can revise
+these words as more audio arrives.
 
 ### Audio backends
 

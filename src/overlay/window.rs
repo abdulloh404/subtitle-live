@@ -13,7 +13,7 @@ use crate::{config::SubtitleConfig, subtitle::CaptionLineBuffer};
 
 use super::{
     OverlayMonitorInfo,
-    platform::x11::{configure_overlay_window, is_x11_window, move_overlay_window},
+    platform::x11::{X11OverlayPositioner, configure_overlay_window, is_x11_window},
 };
 
 /// ระยะเวลาคงข้อความ final ไว้ก่อนซ่อนเมื่อไม่มีข้อความรุ่นใหม่
@@ -32,6 +32,7 @@ type PendingPaintCallback = Rc<RefCell<Option<PaintCallback>>>;
 type TargetMonitorGeometry = Rc<Cell<Option<(i32, i32, i32, i32)>>>;
 /// ตำแหน่ง 9 จุดล่าสุดที่ใช้คำนวณพิกัดหน้าต่าง X11 ขนาดจริง
 type TargetPosition = Rc<RefCell<String>>;
+type SharedX11Positioner = Rc<RefCell<X11OverlayPositioner>>;
 
 /// จอจริงของ GDK จับคู่กับข้อมูลที่ส่งผ่าน IPC
 struct OverlayMonitor {
@@ -79,6 +80,7 @@ pub struct OverlayPresenter {
     target_position: TargetPosition,
     /// หน้าต่างโปร่งใสที่ไม่รับ input
     window: gtk::Window,
+    x11_positioner: SharedX11Positioner,
 }
 
 impl OverlayPresenter {
@@ -134,6 +136,7 @@ impl OverlayPresenter {
         let is_x11 = Rc::new(Cell::new(false));
         let target_monitor_geometry = Rc::new(Cell::new(None));
         let target_position = Rc::new(RefCell::new(config.position.clone()));
+        let x11_positioner = Rc::new(RefCell::new(X11OverlayPositioner::default()));
         let is_x11_for_realize = Rc::clone(&is_x11);
         window.connect_realize(move |window| {
             if let Some(surface) = window.surface() {
@@ -148,6 +151,7 @@ impl OverlayPresenter {
         });
         let target_monitor_geometry_for_map = Rc::clone(&target_monitor_geometry);
         let target_position_for_map = Rc::clone(&target_position);
+        let positioner_for_map = Rc::clone(&x11_positioner);
         let root_for_map = root.clone();
         window.connect_map(move |window| {
             // ย้ำ property เฉพาะช่วงเริ่ม map เพราะ GTK อาจเขียน window type ปกติทับ
@@ -160,9 +164,15 @@ impl OverlayPresenter {
                     root_for_map.clone(),
                     Rc::clone(&target_monitor_geometry_for_map),
                     Rc::clone(&target_position_for_map),
+                    Rc::clone(&positioner_for_map),
                     Duration::from_millis(100),
+                    true,
                 );
             }
+        });
+        let positioner_for_unmap = Rc::clone(&x11_positioner);
+        window.connect_unmap(move |_| {
+            *positioner_for_unmap.borrow_mut() = X11OverlayPositioner::default();
         });
         let presenter = Self {
             applied_config: RefCell::new(None),
@@ -184,6 +194,7 @@ impl OverlayPresenter {
             target_monitor_geometry,
             target_position,
             window,
+            x11_positioner,
         };
         presenter.refresh_monitors();
         presenter.apply_config(config);
@@ -448,6 +459,8 @@ impl OverlayPresenter {
                 &self.root,
                 geometry,
                 self.target_position.borrow().as_str(),
+                &mut self.x11_positioner.borrow_mut(),
+                true,
             ) {
                 eprintln!("Failed to move the subtitle overlay to the selected monitor: {error}");
             }
@@ -461,7 +474,9 @@ impl OverlayPresenter {
             self.root.clone(),
             Rc::clone(&self.target_monitor_geometry),
             Rc::clone(&self.target_position),
+            Rc::clone(&self.x11_positioner),
             delay,
+            false,
         );
     }
 
@@ -721,7 +736,9 @@ fn schedule_monitor_move(
     root: gtk::Overlay,
     target_monitor_geometry: TargetMonitorGeometry,
     target_position: TargetPosition,
+    positioner: SharedX11Positioner,
     delay: Duration,
+    force: bool,
 ) {
     if !is_x11_window(window) {
         return;
@@ -730,8 +747,14 @@ fn schedule_monitor_move(
     glib::timeout_add_local_once(delay, move || {
         if let Some(geometry) = target_monitor_geometry.get()
             && window.is_mapped()
-            && let Err(error) =
-                move_measured_overlay(&window, &root, geometry, target_position.borrow().as_str())
+            && let Err(error) = move_measured_overlay(
+                &window,
+                &root,
+                geometry,
+                target_position.borrow().as_str(),
+                &mut positioner.borrow_mut(),
+                force,
+            )
         {
             eprintln!("Failed to reapply the subtitle overlay position after mapping: {error}");
         }
@@ -744,18 +767,17 @@ fn move_measured_overlay(
     root: &gtk::Overlay,
     monitor: (i32, i32, i32, i32),
     position: &str,
+    positioner: &mut X11OverlayPositioner,
+    force: bool,
 ) -> Result<(), String> {
     let (_, natural_width, _, _) = root.measure(gtk::Orientation::Horizontal, -1);
     let (_, natural_height, _, _) = root.measure(gtk::Orientation::Vertical, natural_width);
-    move_overlay_window(
+    positioner.move_window(
         window,
-        monitor.0,
-        monitor.1,
-        monitor.2,
-        monitor.3,
-        natural_width.max(1),
-        natural_height.max(1),
+        monitor,
+        (natural_width, natural_height),
         position,
+        force,
     )
 }
 

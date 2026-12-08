@@ -83,6 +83,14 @@ pub struct SubtitleFrame {
     pub audio_origin_at: Instant,
 }
 
+/// เวลาต้นทางและเวลาที่ส่ง frame เพื่อแยกเวลาใน overlay จาก latency รวม
+#[derive(Clone, Copy)]
+struct PendingOverlayFrame {
+    id: u64,
+    audio_origin_micros: i64,
+    submitted_at_micros: i64,
+}
+
 /// เจ้าของ lifecycle ของบริการเสียง, STT, tray, config และสถานะ transcript
 pub struct ApplicationRuntime {
     /// Controller อยู่บน GTK thread และเป็นแหล่งสถานะ/config กลางของ UI
@@ -132,7 +140,7 @@ pub struct ApplicationRuntime {
     last_subtitle_update: Option<Instant>,
     metrics: LatencyTracker,
     /// จับคู่ frame id ของ IPC กับต้นทางเสียง โดยเก็บจำนวนคงที่เพื่อรองรับ frame ที่ถูก coalesce
-    pending_overlay_frames: VecDeque<(u64, i64)>,
+    pending_overlay_frames: VecDeque<PendingOverlayFrame>,
     running_requested: bool,
     stt_ready: bool,
     /// เลขคำขอ retry ที่ runtime ประมวลผลแล้ว ป้องกันการเริ่มซ้ำในแต่ละรอบ poll
@@ -327,12 +335,20 @@ impl ApplicationRuntime {
     }
 
     /// ผูก frame ที่ส่งเข้า overlay IPC กับเวลาเริ่ม audio step ต้นทาง
-    pub fn track_overlay_frame(&mut self, frame_id: u64, audio_origin_micros: i64) {
+    pub fn track_overlay_frame(
+        &mut self,
+        frame_id: u64,
+        audio_origin_micros: i64,
+        submitted_at_micros: i64,
+    ) {
         if self.pending_overlay_frames.len() == MAX_PENDING_OVERLAY_FRAMES {
             self.pending_overlay_frames.pop_front();
         }
-        self.pending_overlay_frames
-            .push_back((frame_id, audio_origin_micros));
+        self.pending_overlay_frames.push_back(PendingOverlayFrame {
+            id: frame_id,
+            audio_origin_micros,
+            submitted_at_micros,
+        });
     }
 
     /// บันทึก End-to-End เมื่อ helper ยืนยันว่า GTK ผ่านรอบวาดของ frame แล้ว
@@ -340,16 +356,25 @@ impl ApplicationRuntime {
         let Some(position) = self
             .pending_overlay_frames
             .iter()
-            .position(|(pending_id, _)| *pending_id == frame_id)
+            .position(|pending| pending.id == frame_id)
         else {
             return;
         };
-        let audio_origin_micros = self.pending_overlay_frames[position].1;
+        let pending = self.pending_overlay_frames[position];
         self.pending_overlay_frames.drain(..=position);
-        let Some(duration) = monotonic_duration(audio_origin_micros, rendered_at_micros) else {
+        let Some(duration) = monotonic_duration(pending.audio_origin_micros, rendered_at_micros)
+        else {
             return;
         };
         self.metrics.record_end_to_end(duration);
+        if let Some(delivery) = monotonic_duration(pending.submitted_at_micros, rendered_at_micros)
+        {
+            tracing::trace!(
+                frame_id,
+                overlay_delivery_us = delivery.as_micros() as u64,
+                "Subtitle overlay frame rendered"
+            );
+        }
     }
 
     /// ล้าง frame ที่ไม่มีทางถูกวาดแล้วเมื่อ overlay ถูกซ่อนหรือ transport ล้มเหลว

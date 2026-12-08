@@ -42,6 +42,7 @@ enum DesktopOverlay {
 struct OverlayFrameSubmission {
     frame_id: u64,
     audio_origin_micros: i64,
+    submitted_at_micros: i64,
 }
 
 impl DesktopOverlay {
@@ -72,6 +73,7 @@ impl DesktopOverlay {
                     .map(|frame_id| OverlayFrameSubmission {
                         frame_id,
                         audio_origin_micros: submitted_at_micros.saturating_sub(audio_age_micros),
+                        submitted_at_micros,
                     })
             }
             Self::Unavailable => None,
@@ -424,7 +426,11 @@ fn install_runtime_poll(
                 )
                 && let Some(runtime) = runtime.borrow_mut().as_mut()
             {
-                runtime.track_overlay_frame(submission.frame_id, submission.audio_origin_micros);
+                runtime.track_overlay_frame(
+                    submission.frame_id,
+                    submission.audio_origin_micros,
+                    submission.submitted_at_micros,
+                );
             }
             if update.show_settings {
                 desktop.settings.present();

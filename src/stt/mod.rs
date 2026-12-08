@@ -1,6 +1,7 @@
 //! เวิร์กเกอร์ whisper.cpp ภายในเครื่องและเหตุการณ์ STT สำหรับชั้นแอปพลิเคชัน
 
 mod backend;
+mod timing;
 
 pub use backend::{
     ComputeBackend, available_compute_requests, compiled_compute_backend,
@@ -29,6 +30,8 @@ use crate::{
     config::ComputeRequest,
 };
 
+use timing::{HypothesisWord, time_words};
+
 // คิว debug แยกจากเหตุการณ์หลัก เพื่อไม่ให้การเปิดหน้าดูข้อมูลรบกวน subtitle
 const DEBUG_QUEUE_CAPACITY: usize = 256;
 // เวิร์กเกอร์พักสั้น ๆ ระหว่างรอบเพื่อรับคำสั่งได้ไวโดยไม่วนใช้ CPU เปล่า
@@ -39,6 +42,10 @@ const ENDPOINT_SILENCE_DURATION: Duration = Duration::from_millis(500);
 const SPEECH_PREROLL_DURATION: Duration = Duration::from_millis(160);
 // ไม่ส่งเสียงกระตุกสั้นมากเข้า Whisper และรอให้มีเนื้อเสียงพอสำหรับ partial แรก
 const MINIMUM_SPEECH_DURATION: Duration = Duration::from_millis(240);
+// ให้คำใหม่ที่มี anchor ขึ้นได้หลังรอหลายรอบ โดยยังเปิดให้ผลถัดไปแก้ช่วงท้าย
+const PARTIAL_PREVIEW_DELAY: Duration = Duration::from_millis(500);
+const MAX_PARTIAL_PREVIEW_WORDS: usize = 3;
+const PREVIEW_REPEAT_LOOKBACK: usize = 3;
 // จำกัด context ระหว่างเสียงพูดต่อเนื่องเพื่อให้ rolling window ทำงานได้โดยไม่ต้องปิด segment
 const MAX_CONFIRMED_CONTEXT_WORDS: usize = 64;
 // ให้ hypothesis ที่มี anchor ตรงกันแก้คำท้ายได้ในขอบเขตใกล้รอยต่อ
@@ -82,11 +89,18 @@ pub struct SttStartConfig {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TranscriptUpdate {
     /// สมมติฐานที่ยังแก้ไขได้เมื่อเสียงใหม่เข้ามา
-    Partial { segment_id: u64, text: String },
+    Partial {
+        segment_id: u64,
+        text: String,
+        /// ข้อความรวมคำจากช่วงเสียงเดิมและช่วงปัจจุบันเรียบร้อยแล้ว
+        is_aligned: bool,
+    },
     /// ข้อความที่นิ่งแล้วและใช้ปิดช่วงปัจจุบัน
     Final {
         segment_id: u64,
         text: String,
+        /// ข้อความรวมคำจากช่วงเสียงเดิมและช่วงปัจจุบันเรียบร้อยแล้ว
+        is_aligned: bool,
         /// ระบุว่าเสียงช่วงต้นเลื่อนออกจากหน้าต่างที่ใช้ถอดผลสุดท้ายแล้ว
         is_rolling: bool,
     },
@@ -478,6 +492,8 @@ fn next_command(commands: &Receiver<WorkerCommand>, active: bool) -> CommandStat
 struct ActiveStt {
     /// สถานะภายในของ Whisper ที่เก็บโมเดลและบัฟเฟอร์คำนวณไว้ใช้ซ้ำ
     state: WhisperState,
+    /// ขอบเขต token ข้อความ ใช้ข้าม token ควบคุมเมื่ออ่าน timestamp
+    token_eot: i32,
     /// ค่าภาษาและขนาดหน้าต่างที่ใช้สร้างพารามิเตอร์การอนุมาน
     config: SttStartConfig,
     /// ระบุว่าพารามิเตอร์ context ร้องขอให้ใช้ GPU หรือไม่
@@ -486,6 +502,8 @@ struct ActiveStt {
     gpu_device: i32,
     /// ตัวอย่างเสียงล่าสุดไม่เกิน `window_samples` สำหรับหน้าต่างแบบเลื่อน
     rolling_audio: VecDeque<f32>,
+    /// ตำแหน่งตัวอย่างแรกของ rolling window นับจากต้น segment
+    rolling_start_sample: usize,
     /// มีตัวอย่างเสียงต้นช่วงที่พ้นหน้าต่างปัจจุบันแล้วหรือไม่
     window_rolled: bool,
     /// จำนวนตัวอย่างสูงสุดที่ส่งเข้า Whisper ต่อหนึ่งรอบ
@@ -516,6 +534,10 @@ struct ActiveStt {
     partial_stability: PartialStabilityGate,
     /// ผล Partial ล่าสุดที่ส่งออก ใช้ fallback และป้องกัน event ซ้ำ
     previous_partial: String,
+    /// ระบุว่าข้อความล่าสุดนำช่วงเสียงมารวมกันแล้ว
+    previous_partial_aligned: bool,
+    /// เวลาที่ส่งข้อความใหม่ครั้งล่าสุด
+    last_partial_at: Option<Instant>,
     /// ระบุว่ากำลังสะสม utterance ซึ่งยังแก้ไขได้
     speech_active: bool,
 }
@@ -524,43 +546,114 @@ struct ActiveStt {
 #[derive(Debug, Default)]
 struct PartialStabilityGate {
     /// hypothesis ดิบจาก inference ก่อนหน้า ใช้เทียบกับผลรอบใหม่
-    previous_hypothesis: Vec<String>,
+    previous_hypothesis: Vec<HypothesisWord>,
     /// คำที่ยืนยันและส่งออกแล้ว ใช้รักษา anchor เมื่อ rolling window เหลือคำซ้อนเดียว
-    confirmed_context: Vec<String>,
+    confirmed_context: Vec<HypothesisWord>,
+    /// ผลที่ส่งล่าสุดมีคำท้ายซึ่งยังไม่ได้ยืนยันสองรอบหรือไม่
+    preview_active: bool,
 }
 
 impl PartialStabilityGate {
-    /// แสดงคำแรกระหว่างรอยืนยัน hypothesis แล้วให้ stability gate ดูแลผลถัดไป
-    fn next_partial(&mut self, hypothesis: &str, previous_partial: &str) -> Option<String> {
-        let text = match self.confirm(hypothesis) {
-            Some(confirmed) => confirmed,
-            None if previous_partial.is_empty() => {
-                normalize_partial_hypothesis_text(hypothesis.split_whitespace().next()?)
+    /// แสดงคำแรกทันที แล้วเปิดคำใหม่ที่ต่อกับข้อความเดิมได้เมื่อรอนาน
+    fn next_partial(
+        &mut self,
+        incoming: Vec<HypothesisWord>,
+        previous_partial: &str,
+        allow_preview: bool,
+    ) -> Option<(String, bool)> {
+        let confirmed = self.confirm_words(incoming);
+        let confirmed_text = joined_words(&self.confirmed_context);
+        let max_trimmed_words =
+            if self.preview_active && self.confirmed_context.len() == MAX_CONFIRMED_CONTEXT_WORDS {
+                MAX_PARTIAL_PREVIEW_WORDS
+            } else {
+                0
+            };
+        if confirmed && confirmed_text != previous_partial {
+            let confirms_preview_prefix = self.preview_active
+                && retained_preview_text(&confirmed_text, max_trimmed_words)
+                    .any(|retained| has_new_suffix(previous_partial, retained));
+            // การยืนยันได้บางคำยังไม่ใช่หลักฐานว่าคำท้ายที่แสดงไปแล้วผิด
+            if !confirms_preview_prefix {
+                self.preview_active = false;
+                return Some((confirmed_text, all_words_timed(&self.confirmed_context)));
             }
-            None => return None,
-        };
-        (!text.is_empty() && text != previous_partial).then_some(text)
+        } else if confirmed_text == previous_partial {
+            self.preview_active = false;
+        }
+
+        if previous_partial.is_empty() {
+            let first = self.previous_hypothesis.first()?;
+            let preview = normalize_partial_hypothesis_text(&first.text);
+            if !preview.is_empty() {
+                self.preview_active = true;
+                return Some((preview, false));
+            }
+        } else if allow_preview {
+            let (overlap, start) =
+                confirmed_context_append_start(&self.confirmed_context, &self.previous_hypothesis)?;
+            // เมื่อไม่มีเวลาเสียง ต้องมีคำที่ตรงกันมากกว่าหนึ่งคำเพื่อใช้เป็น anchor
+            let timed = all_words_timed(&self.confirmed_context)
+                && all_words_timed(&self.previous_hypothesis);
+            if overlap < 2 && !timed {
+                return None;
+            }
+            let tail = &self.previous_hypothesis[start..];
+            if !tail.is_empty() {
+                let mut preview = self.confirmed_context.clone();
+                for (index, word) in tail.iter().take(MAX_PARTIAL_PREVIEW_WORDS).enumerate() {
+                    if repeats_recent_preview(&preview, &tail[index..]) {
+                        break;
+                    }
+                    preview.push(word.clone());
+                }
+                let full_text = joined_words(&preview);
+                let visible_text = bounded_text(&preview);
+                if visible_text != previous_partial
+                    && retained_preview_text(&full_text, max_trimmed_words)
+                        .any(|retained| has_new_suffix(retained, previous_partial))
+                {
+                    self.preview_active = true;
+                    return Some((visible_text, timed));
+                }
+            }
+        }
+        None
     }
 
-    /// คืน confirmed context ที่ต่อจากรอบก่อน และเก็บ hypothesis ใหม่ไว้เทียบรอบถัดไป
+    #[cfg(test)]
     fn confirm(&mut self, hypothesis: &str) -> Option<String> {
-        let incoming = hypothesis
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        self.confirm_words(timing::untimed_words(hypothesis))
+            .then(|| joined_words(&self.confirmed_context))
+    }
+
+    /// ยืนยันคำที่ตรงทั้งข้อความและช่วงเสียง แล้วสะสม context ข้าม rolling window
+    fn confirm_words(&mut self, incoming: Vec<HypothesisWord>) -> bool {
         if incoming.is_empty() {
             self.previous_hypothesis.clear();
-            return None;
+            return false;
         }
 
         let previous = std::mem::replace(&mut self.previous_hypothesis, incoming);
         let current = &self.previous_hypothesis;
-        let (current_start, confirmed_words) = longest_common_word_run(&previous, current)?;
+        let Some((previous_start, current_start, confirmed_words)) =
+            longest_common_word_run(&previous, current)
+        else {
+            return false;
+        };
 
         // คำเดียวมีโอกาสตรงกันโดยบังเอิญสูง ยกเว้น hypothesis ฝั่งใดฝั่งหนึ่ง
-        // มีคำเดียวจริง ซึ่งเป็นกรณีเริ่มพูดหรือรอยต่อของ rolling window
+        // มีคำเดียวจริง หรือเวลาเสียงยืนยันว่าสองรอบได้ยินคำเดียวกัน
         if confirmed_words == 1 && previous.len() > 1 && current.len() > 1 {
-            return None;
+            let word = &current[current_start];
+            let is_anchor = (previous_start == 0 && current_start == 0)
+                || self
+                    .confirmed_context
+                    .last()
+                    .is_some_and(|last| last.matches(word));
+            if !is_anchor || previous[previous_start].span.is_none() || word.span.is_none() {
+                return false;
+            }
         }
 
         let confirmed = current[current_start..current_start + confirmed_words].to_vec();
@@ -569,13 +662,21 @@ impl PartialStabilityGate {
             *context = confirmed;
         } else if !confirmed_run_is_contained(context, &confirmed) {
             let append_start =
-                if let Some(start) = confirmed_context_append_start(context, &confirmed) {
+                if let Some((_, start)) = confirmed_context_append_start(context, &confirmed) {
                     start
                 } else if let Some((retained, overlap)) =
                     confirmed_context_tail_revision(context, &confirmed)
                 {
                     context.truncate(retained);
                     overlap
+                } else if let Some(last) = context.last().and_then(|word| word.span)
+                    && all_words_timed(&confirmed)
+                {
+                    // คำจากเสียงเดิมที่ไม่มี anchor อาจเป็นการถอดใหม่ จึงต่อเฉพาะคำที่เกิดหลังบริบท
+                    confirmed
+                        .iter()
+                        .position(|word| word.span.is_some_and(|span| last.ends_before(span)))
+                        .unwrap_or(confirmed.len())
                 } else {
                     0
                 };
@@ -584,13 +685,39 @@ impl PartialStabilityGate {
         let excess = context.len().saturating_sub(MAX_CONFIRMED_CONTEXT_WORDS);
         context.drain(..excess);
 
-        Some(context.join(" "))
+        true
+    }
+
+    /// เก็บคำที่อยู่ก่อนช่วงเสียงของ Final แล้วใช้ผลยืนยันแก้เฉพาะช่วงที่ยังอยู่ใน window
+    fn rolling_final(&self, incoming: &[HypothesisWord]) -> Option<String> {
+        let context = &self.confirmed_context;
+        if !all_words_timed(context) || !all_words_timed(incoming) {
+            return None;
+        }
+        let start = incoming.first()?.span?;
+        let keep = if let Some((previous_start, _, length)) =
+            longest_common_word_run(context, incoming)
+            && length >= 2
+        {
+            context[..previous_start]
+                .iter()
+                .take_while(|word| word.span.is_some_and(|span| span.ends_before(start)))
+                .count()
+        } else if context.last()?.span?.ends_before(start) {
+            context.len()
+        } else {
+            return None;
+        };
+        let mut words = context[..keep].to_vec();
+        words.extend_from_slice(incoming);
+        Some(bounded_text(&words))
     }
 
     /// ล้าง candidate และ confirmed context เมื่อจบ segment หรือเกิด audio discontinuity
     fn clear(&mut self) {
         self.previous_hypothesis.clear();
         self.confirmed_context.clear();
+        self.preview_active = false;
     }
 }
 
@@ -631,6 +758,7 @@ impl ActiveStt {
                     config.model_path.display()
                 )
             })?;
+        let token_eot = context.token_eot();
         let state = context
             .create_state()
             .map_err(|error| format!("Failed to initialize Whisper inference state: {error}"))?;
@@ -639,10 +767,12 @@ impl ActiveStt {
 
         Ok(Self {
             state,
+            token_eot,
             config,
             gpu_backend_requested,
             gpu_device,
             rolling_audio: VecDeque::with_capacity(window_samples),
+            rolling_start_sample: 0,
             window_rolled: false,
             window_samples,
             step_samples,
@@ -658,6 +788,8 @@ impl ActiveStt {
             segment_id: 1,
             partial_stability: PartialStabilityGate::default(),
             previous_partial: String::new(),
+            previous_partial_aligned: false,
+            last_partial_at: None,
             speech_active: false,
         })
     }
@@ -775,10 +907,10 @@ impl ActiveStt {
                 break;
             }
         }
-        self.window_rolled |= self.rolling_audio.len() > self.window_samples;
-        while self.rolling_audio.len() > self.window_samples {
-            self.rolling_audio.pop_front();
-        }
+        let removed_samples = self.rolling_audio.len().saturating_sub(self.window_samples);
+        self.window_rolled |= removed_samples > 0;
+        self.rolling_audio.drain(..removed_samples);
+        self.rolling_start_sample = self.rolling_start_sample.saturating_add(removed_samples);
 
         if !self.speech_active {
             return Ok(None);
@@ -819,6 +951,7 @@ impl ActiveStt {
         params.set_translate(false);
         params.set_no_context(true);
         params.set_single_segment(!final_inference);
+        params.set_token_timestamps(true);
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -845,7 +978,14 @@ impl ActiveStt {
         } else {
             normalize_partial_hypothesis_text(&normalized_text)
         };
-        let update = self.make_update(processed_text.clone(), final_inference);
+        let words = time_words(
+            &self.state,
+            &processed_text,
+            self.token_eot,
+            self.rolling_start_sample,
+            audio.len(),
+        );
+        let update = self.make_update(&processed_text, words, final_inference);
         let whisper_model_duration = whisper_model_started.elapsed();
         let debug_record = debug_enabled.then(|| {
             let (kind, emitted_text) = match update.as_ref() {
@@ -893,31 +1033,53 @@ impl ActiveStt {
     /// สร้าง Partial ระหว่างพูด หรือสร้าง Final ตาม endpoint
     fn make_update(
         &mut self,
-        hypothesis: String,
+        hypothesis: &str,
+        words: Vec<HypothesisWord>,
         final_inference: bool,
     ) -> Option<TranscriptUpdate> {
-        let hypothesis = hypothesis.trim().to_owned();
         if final_inference {
-            let text = final_hypothesis_or_previous(hypothesis, &self.previous_partial)?;
+            let aligned = self
+                .window_rolled
+                .then(|| self.partial_stability.rolling_final(&words))
+                .flatten();
+            let is_aligned = if hypothesis.is_empty() {
+                self.previous_partial_aligned
+            } else {
+                aligned.is_some()
+            };
+            let text = if let Some(text) = aligned {
+                text
+            } else {
+                final_hypothesis_or_previous(hypothesis, &self.previous_partial)?
+            };
             return Some(TranscriptUpdate::Final {
                 segment_id: self.segment_id,
                 text,
+                is_aligned,
                 is_rolling: self.window_rolled,
             });
         }
-        let text = self
-            .partial_stability
-            .next_partial(&hypothesis, &self.previous_partial)?;
+        let published_at = Instant::now();
+        let allow_preview = self.last_partial_at.is_some_and(|last_partial_at| {
+            published_at.saturating_duration_since(last_partial_at) >= PARTIAL_PREVIEW_DELAY
+        });
+        let (text, is_aligned) =
+            self.partial_stability
+                .next_partial(words, &self.previous_partial, allow_preview)?;
         self.previous_partial.clone_from(&text);
+        self.previous_partial_aligned = is_aligned;
+        self.last_partial_at = Some(published_at);
         Some(TranscriptUpdate::Partial {
             segment_id: self.segment_id,
             text,
+            is_aligned,
         })
     }
 
     /// ล้างเฉพาะบัฟเฟอร์เสียง แต่คงรหัสช่วงและโมเดลที่โหลดไว้
     fn reset_audio(&mut self) {
         self.rolling_audio.clear();
+        self.rolling_start_sample = 0;
         self.window_rolled = false;
         self.pre_roll_audio.clear();
         self.samples_since_partial = 0;
@@ -928,6 +1090,8 @@ impl ActiveStt {
         self.input_idle_since = None;
         self.partial_stability.clear();
         self.previous_partial.clear();
+        self.previous_partial_aligned = false;
+        self.last_partial_at = None;
         self.speech_active = false;
     }
 
@@ -939,8 +1103,59 @@ impl ActiveStt {
     }
 }
 
+fn joined_words(words: &[HypothesisWord]) -> String {
+    words
+        .iter()
+        .map(|word| word.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn bounded_text(words: &[HypothesisWord]) -> String {
+    joined_words(&words[words.len().saturating_sub(MAX_CONFIRMED_CONTEXT_WORDS)..])
+}
+
+fn all_words_timed(words: &[HypothesisWord]) -> bool {
+    !words.is_empty() && words.iter().all(|word| word.span.is_some())
+}
+
+fn has_new_suffix(text: &str, prefix: &str) -> bool {
+    text.strip_prefix(prefix)
+        .is_some_and(|suffix| suffix.starts_with(char::is_whitespace))
+}
+
+fn retained_preview_text(text: &str, max_trimmed_words: usize) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(text), |text| {
+        text.split_once(' ').map(|(_, rest)| rest)
+    })
+    .take(max_trimmed_words + 1)
+}
+
+/// รอการยืนยันก่อนแสดงคำหรือวลีที่ซ้ำใกล้รอยต่อของ draft
+fn repeats_recent_preview(preceding: &[HypothesisWord], suffix: &[HypothesisWord]) -> bool {
+    let recent = &preceding[preceding.len().saturating_sub(PREVIEW_REPEAT_LOOKBACK)..];
+    let word = &suffix[0].text;
+    let same_word = |previous: &HypothesisWord| stability_words_equal(word, &previous.text);
+    recent.last().is_some_and(same_word)
+        || (word
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .chars()
+            .count()
+            >= 4
+            && recent.iter().any(same_word))
+        || suffix.get(1).is_some_and(|next| {
+            recent
+                .windows(2)
+                .any(|pair| same_word(&pair[0]) && stability_words_equal(&next.text, &pair[1].text))
+        })
+}
+
 /// หาช่วงคำต่อเนื่องที่ยาวที่สุดซึ่งพบใน hypothesis สองรอบโดยไม่สนวรรคตอนท้าย
-fn longest_common_word_run(previous: &[String], current: &[String]) -> Option<(usize, usize)> {
+fn longest_common_word_run(
+    previous: &[HypothesisWord],
+    current: &[HypothesisWord],
+) -> Option<(usize, usize, usize)> {
+    let mut best_previous_start = 0;
     let mut best_current_start = 0;
     let mut best_length = 0;
 
@@ -949,10 +1164,7 @@ fn longest_common_word_run(previous: &[String], current: &[String]) -> Option<(u
             let mut length = 0;
             while previous_start + length < previous.len()
                 && current_start + length < current.len()
-                && stability_words_equal(
-                    &previous[previous_start + length],
-                    &current[current_start + length],
-                )
+                && previous[previous_start + length].matches(&current[current_start + length])
             {
                 length += 1;
             }
@@ -960,23 +1172,27 @@ fn longest_common_word_run(previous: &[String], current: &[String]) -> Option<(u
             let current_end = current_start + length;
             let best_end = best_current_start + best_length;
             if length > best_length || (length == best_length && current_end > best_end) {
+                best_previous_start = previous_start;
                 best_current_start = current_start;
                 best_length = length;
             }
         }
     }
 
-    (best_length > 0).then_some((best_current_start, best_length))
+    (best_length > 0).then_some((best_previous_start, best_current_start, best_length))
 }
 
 /// ตรวจว่าช่วงยืนยันใหม่มีอยู่ครบแล้วภายใน confirmed context เดิมหรือไม่
-fn confirmed_run_is_contained(previous: &[String], incoming: &[String]) -> bool {
+fn confirmed_run_is_contained(previous: &[HypothesisWord], incoming: &[HypothesisWord]) -> bool {
     longest_common_word_run(previous, incoming)
-        .is_some_and(|(_, matched)| matched == incoming.len())
+        .is_some_and(|(_, _, matched)| matched == incoming.len())
 }
 
 /// หาตำแหน่งคำใหม่หลัง anchor ที่เชื่อมกับท้าย confirmed context ได้ดีที่สุด
-fn confirmed_context_append_start(previous: &[String], incoming: &[String]) -> Option<usize> {
+fn confirmed_context_append_start(
+    previous: &[HypothesisWord],
+    incoming: &[HypothesisWord],
+) -> Option<(usize, usize)> {
     let mut best = None;
     for incoming_start in 0..incoming.len() {
         let maximum = previous.len().min(incoming.len() - incoming_start);
@@ -984,7 +1200,7 @@ fn confirmed_context_append_start(previous: &[String], incoming: &[String]) -> O
             previous[previous.len() - length..]
                 .iter()
                 .zip(&incoming[incoming_start..incoming_start + length])
-                .all(|(left, right)| stability_words_equal(left, right))
+                .all(|(left, right)| left.matches(right))
         });
         let Some(overlap) = overlap else {
             continue;
@@ -996,13 +1212,13 @@ fn confirmed_context_append_start(previous: &[String], incoming: &[String]) -> O
             best = Some((overlap, append_start));
         }
     }
-    best.map(|(_, append_start)| append_start)
+    best
 }
 
 /// หา anchor อย่างน้อยสองคำก่อนส่วนท้ายที่ hypothesis ใหม่แก้
 fn confirmed_context_tail_revision(
-    previous: &[String],
-    incoming: &[String],
+    previous: &[HypothesisWord],
+    incoming: &[HypothesisWord],
 ) -> Option<(usize, usize)> {
     let mut best = None;
     for replaced in 1..=MAX_REVISED_TAIL_WORDS.min(previous.len()) {
@@ -1012,7 +1228,7 @@ fn confirmed_context_tail_revision(
             previous[retained - length..retained]
                 .iter()
                 .zip(incoming)
-                .all(|(left, right)| stability_words_equal(left, right))
+                .all(|(left, right)| left.matches(right))
         }) && best.is_none_or(|(_, best_overlap)| overlap > best_overlap)
         {
             best = Some((retained, overlap));
@@ -1029,12 +1245,12 @@ fn stability_words_equal(left: &str, right: &str) -> bool {
 }
 
 /// ใช้ partial ล่าสุดเมื่อ Whisper คืน Final ว่าง เพื่อไม่ลบข้อความที่เคยแสดงแล้ว
-fn final_hypothesis_or_previous(hypothesis: String, previous_partial: &str) -> Option<String> {
+fn final_hypothesis_or_previous(hypothesis: &str, previous_partial: &str) -> Option<String> {
     if hypothesis.is_empty() {
         let previous_partial = previous_partial.trim();
         (!previous_partial.is_empty()).then(|| previous_partial.to_owned())
     } else {
-        Some(hypothesis)
+        Some(hypothesis.to_owned())
     }
 }
 
@@ -1163,6 +1379,7 @@ mod tests {
     use super::{
         MAX_CONFIRMED_CONTEXT_WORDS, PartialStabilityGate, final_hypothesis_or_previous,
         normalize_hypothesis_text, normalize_partial_hypothesis_text, spawn_service,
+        timing::{HypothesisWord, WordSpan, untimed_words},
     };
     use crate::audio::LatestQueue;
 
@@ -1219,11 +1436,214 @@ mod tests {
     fn first_word_is_visible_before_later_hypotheses_are_confirmed() {
         let mut gate = PartialStabilityGate::default();
 
-        assert_eq!(gate.next_partial("We should go", ""), Some("We".to_owned()));
-        assert_eq!(gate.next_partial("We might leave", "We"), None);
         assert_eq!(
-            gate.next_partial("We might leave", "We"),
-            Some("We might leave".to_owned())
+            gate.next_partial(untimed_words("We should go"), "", false),
+            Some(("We".to_owned(), false))
+        );
+        assert_eq!(
+            gate.next_partial(untimed_words("We might leave"), "We", false),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(untimed_words("We might leave"), "We", false),
+            Some(("We might leave".to_owned(), false))
+        );
+    }
+
+    #[test]
+    fn stalled_partial_releases_only_new_words_after_a_stable_anchor() {
+        let mut gate = PartialStabilityGate::default();
+        gate.confirm("We might leave");
+        gate.confirm("We might leave");
+        let visible = "We might leave";
+        let incoming = "We might leave after lunch with friends";
+
+        assert_eq!(
+            gate.next_partial(untimed_words(incoming), visible, false),
+            None
+        );
+        gate.confirm(visible);
+        assert_eq!(
+            gate.next_partial(untimed_words(incoming), visible, true),
+            Some(("We might leave after lunch with".to_owned(), false))
+        );
+
+        let preview = "We might leave after lunch with";
+        assert_eq!(
+            gate.next_partial(untimed_words("We might leave after dinner"), preview, true),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(untimed_words("leave on Tuesday"), preview, true),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(untimed_words(visible), preview, true),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(untimed_words("leave after lunch with"), preview, true),
+            None
+        );
+    }
+
+    #[test]
+    fn partial_preview_waits_for_confirmation_before_repeating_nearby_words() {
+        let mut gate = PartialStabilityGate::default();
+        let visible = "a short break between ideas";
+        gate.confirm(visible);
+        gate.confirm(visible);
+
+        assert_eq!(
+            gate.next_partial(untimed_words("between ideas and ideas"), visible, true),
+            Some(("a short break between ideas and".to_owned(), false))
+        );
+        assert_eq!(
+            gate.next_partial(
+                untimed_words("between ideas and I say"),
+                "a short break between ideas and",
+                false,
+            ),
+            None
+        );
+
+        gate.clear();
+        let visible = "the answer was very";
+        let incoming = "was very very clear";
+        gate.confirm(visible);
+        gate.confirm(visible);
+        assert_eq!(
+            gate.next_partial(untimed_words(incoming), visible, true),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(untimed_words(incoming), visible, false),
+            Some(("the answer was very very clear".to_owned(), false))
+        );
+    }
+
+    #[test]
+    fn partial_confirmation_does_not_undo_a_preview_at_the_context_limit() {
+        let mut gate = PartialStabilityGate::default();
+        let limit = MAX_CONFIRMED_CONTEXT_WORDS;
+        let words = (0..limit + 3)
+            .map(|index| format!("word{index}"))
+            .collect::<Vec<_>>();
+        let visible = words[..limit].join(" ");
+        gate.confirm(&visible);
+        gate.confirm(&visible);
+
+        let preview = words[2..limit + 2].join(" ");
+        assert_eq!(
+            gate.next_partial(untimed_words(&words[..limit + 2].join(" ")), &visible, true),
+            Some((preview.clone(), false))
+        );
+        assert_eq!(
+            gate.next_partial(
+                untimed_words(&words[..limit + 1].join(" ")),
+                &preview,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(untimed_words(&words.join(" ")), &preview, true),
+            Some((words[3..].join(" "), false))
+        );
+    }
+
+    fn timed_words(words: &str, start: usize) -> Vec<HypothesisWord> {
+        timed_words_with_duration(words, start, 3_200)
+    }
+
+    fn timed_words_with_duration(
+        words: &str,
+        start: usize,
+        word_samples: usize,
+    ) -> Vec<HypothesisWord> {
+        untimed_words(words)
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut word)| {
+                let start = start + index * word_samples;
+                word.span = Some(WordSpan {
+                    start,
+                    end: start + word_samples,
+                });
+                word
+            })
+            .collect()
+    }
+
+    #[test]
+    fn timing_distinguishes_rolling_overlap_from_a_later_repeated_phrase() {
+        let mut gate = PartialStabilityGate::default();
+        let visible = "try it again";
+        assert_eq!(
+            gate.next_partial(timed_words(visible, 0), "", false),
+            Some(("try".to_owned(), false))
+        );
+        assert_eq!(
+            gate.next_partial(timed_words(visible, 160), "try", false),
+            Some((visible.to_owned(), true))
+        );
+        assert_eq!(
+            gate.next_partial(timed_words("it again", 3_200), visible, false),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(timed_words("it again", 12_800), visible, false),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(timed_words("it again", 12_960), visible, false),
+            Some(("try it again it again".to_owned(), true))
+        );
+        assert_eq!(
+            gate.rolling_final(&timed_words("it again today.", 12_800)),
+            Some("try it again it again today.".to_owned())
+        );
+    }
+
+    #[test]
+    fn adjacent_short_words_are_distinct_and_the_final_keeps_the_earlier_one() {
+        let mut gate = PartialStabilityGate::default();
+        let timed = |text, start| timed_words_with_duration(text, start, 800);
+        gate.confirm_words(timed("wait", 8_000));
+        gate.confirm_words(timed("wait", 8_000));
+        assert_eq!(gate.next_partial(timed("wait", 8_800), "wait", false), None);
+        assert_eq!(
+            gate.next_partial(timed("wait", 8_800), "wait", false),
+            Some(("wait wait".to_owned(), true))
+        );
+
+        gate.clear();
+        gate.confirm_words(timed("I am here", 8_000));
+        gate.confirm_words(timed("I am here", 8_000));
+        assert_eq!(
+            gate.rolling_final(&timed("am here.", 8_800)),
+            Some("I am here.".to_owned())
+        );
+    }
+
+    #[test]
+    fn timing_fallback_preserves_the_earlier_untimed_context() {
+        let mut gate = PartialStabilityGate::default();
+        gate.confirm("start here and keep");
+        gate.confirm("start here and keep");
+
+        let visible = "start here and keep";
+        assert_eq!(
+            gate.next_partial(timed_words("and keep going", 6_400), visible, false),
+            None
+        );
+        assert_eq!(
+            gate.next_partial(timed_words("and keep going", 6_560), visible, false),
+            Some(("start here and keep going".to_owned(), false))
+        );
+        assert_eq!(
+            gate.rolling_final(&timed_words("and keep going.", 6_400)),
+            None
         );
     }
 
@@ -1320,13 +1740,13 @@ mod tests {
     #[test]
     fn empty_final_uses_previous_partial() {
         assert_eq!(
-            final_hypothesis_or_previous(String::new(), " previous partial "),
+            final_hypothesis_or_previous("", " previous partial "),
             Some("previous partial".to_owned())
         );
         assert_eq!(
-            final_hypothesis_or_previous("final transcript".to_owned(), "previous partial"),
+            final_hypothesis_or_previous("final transcript", "previous partial"),
             Some("final transcript".to_owned())
         );
-        assert_eq!(final_hypothesis_or_previous(String::new(), "  "), None);
+        assert_eq!(final_hypothesis_or_previous("", "  "), None);
     }
 }

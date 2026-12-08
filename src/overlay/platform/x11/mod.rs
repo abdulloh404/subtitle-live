@@ -1,5 +1,7 @@
 //! X11/EWMH properties สำหรับ overlay ที่ทำงานได้ทั้ง Native X11 และ XWayland
 
+use std::time::{Duration, Instant};
+
 use gdk_x11::X11Surface;
 use gtk::prelude::*;
 use x11rb::{
@@ -14,6 +16,35 @@ use x11rb::{
 
 /// ระยะห่างของกล่อง subtitle จากขอบ work area
 const SCREEN_EDGE_GAP_PX: i64 = 32;
+/// รอบตรวจ work area เมื่อขนาดและตำแหน่งที่ขอวางยังเหมือนเดิม
+const WORKAREA_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Eq, PartialEq)]
+struct OverlayPositionRequest {
+    xid: Window,
+    monitor: (i32, i32, u32, u32),
+    size: (u32, u32),
+    anchor: String,
+}
+
+struct AppliedOverlayPosition {
+    request: OverlayPositionRequest,
+    rectangle: (i32, i32, u32, u32),
+    checked_at: Instant,
+}
+
+impl AppliedOverlayPosition {
+    fn is_current(&self, request: &OverlayPositionRequest, now: Instant) -> bool {
+        self.request == *request
+            && now.saturating_duration_since(self.checked_at) < WORKAREA_REFRESH_INTERVAL
+    }
+}
+
+/// เก็บพิกัดที่ X11 รับไปแล้วเพื่อข้าม round trip เมื่อ caption เปลี่ยนแต่ตำแหน่งเดิม
+#[derive(Default)]
+pub(in crate::overlay) struct X11OverlayPositioner {
+    applied: Option<AppliedOverlayPosition>,
+}
 
 /// ตรวจว่า GTK window นี้ถูกสร้างบน X11 backend
 pub(in crate::overlay) fn is_x11_window(window: &gtk::Window) -> bool {
@@ -85,79 +116,107 @@ pub(in crate::overlay) fn configure_overlay_window(
         .map_err(|error| format!("failed to flush X11 commands: {error}"))
 }
 
-/// ย้ายหน้าต่าง override-redirect ไปยัง work area โดยไม่ผ่าน window manager
-pub(in crate::overlay) fn move_overlay_window(
-    window: &gtk::Window,
-    monitor_x: i32,
-    monitor_y: i32,
-    monitor_width: i32,
-    monitor_height: i32,
-    overlay_width: i32,
-    overlay_height: i32,
-    position: &str,
-) -> Result<(), String> {
-    let monitor_width = u32::try_from(monitor_width)
-        .ok()
-        .filter(|width| *width > 0)
-        .ok_or_else(|| format!("invalid monitor width: {monitor_width}"))?;
-    let monitor_height = u32::try_from(monitor_height)
-        .ok()
-        .filter(|height| *height > 0)
-        .ok_or_else(|| format!("invalid monitor height: {monitor_height}"))?;
-    let surface = window
-        .surface()
-        .ok_or_else(|| "the GTK overlay does not have a GDK surface yet".to_owned())?;
-    let x11_surface = surface
-        .downcast_ref::<X11Surface>()
-        .ok_or_else(|| "the subtitle overlay is not using the X11 backend".to_owned())?;
-    let xid = u32::try_from(x11_surface.xid())
-        .map_err(|_| "the X11 window ID exceeds 32 bits".to_owned())?;
-    let (connection, screen_index) = x11rb::connect(None)
-        .map_err(|error| format!("failed to connect to the X11 display: {error}"))?;
-    let root = connection
-        .setup()
-        .roots
-        .get(screen_index)
-        .ok_or_else(|| format!("X11 screen index {screen_index} was not found"))?
-        .root;
-    let atoms = Atoms::load(&connection)?;
-    let monitor = (monitor_x, monitor_y, monitor_width, monitor_height);
-    let (workarea_x, workarea_y, workarea_width, workarea_height) =
-        monitor_workarea(&connection, root, &atoms, monitor).unwrap_or(monitor);
-    let overlay_width = u32::try_from(overlay_width)
-        .unwrap_or(1)
-        .max(1)
-        .min(workarea_width);
-    let overlay_height = u32::try_from(overlay_height)
-        .unwrap_or(1)
-        .max(1)
-        .min(workarea_height);
-    let (x, y) = anchored_position(
-        workarea_x,
-        workarea_y,
-        workarea_width,
-        workarea_height,
-        overlay_width,
-        overlay_height,
-        position,
-    );
-
-    connection
-        .configure_window(
+impl X11OverlayPositioner {
+    /// ย้ายหน้าต่าง override-redirect เมื่อพิกัดเปลี่ยน หรือเมื่อย้ำตำแหน่งหลัง map
+    pub(in crate::overlay) fn move_window(
+        &mut self,
+        window: &gtk::Window,
+        monitor: (i32, i32, i32, i32),
+        size: (i32, i32),
+        anchor: &str,
+        force: bool,
+    ) -> Result<(), String> {
+        let (monitor_x, monitor_y, monitor_width, monitor_height) = monitor;
+        let monitor_width = u32::try_from(monitor_width)
+            .ok()
+            .filter(|width| *width > 0)
+            .ok_or_else(|| format!("invalid monitor width: {monitor_width}"))?;
+        let monitor_height = u32::try_from(monitor_height)
+            .ok()
+            .filter(|height| *height > 0)
+            .ok_or_else(|| format!("invalid monitor height: {monitor_height}"))?;
+        let surface = window
+            .surface()
+            .ok_or_else(|| "the GTK overlay does not have a GDK surface yet".to_owned())?;
+        let x11_surface = surface
+            .downcast_ref::<X11Surface>()
+            .ok_or_else(|| "the subtitle overlay is not using the X11 backend".to_owned())?;
+        let xid = u32::try_from(x11_surface.xid())
+            .map_err(|_| "the X11 window ID exceeds 32 bits".to_owned())?;
+        let monitor = (monitor_x, monitor_y, monitor_width, monitor_height);
+        let size = (size.0.max(1) as u32, size.1.max(1) as u32);
+        let request = OverlayPositionRequest {
             xid,
-            &ConfigureWindowAux::new()
-                .x(x)
-                .y(y)
-                .width(overlay_width)
-                .height(overlay_height)
-                .stack_mode(StackMode::ABOVE),
-        )
-        .map_err(|error| format!("failed to send the X11 overlay move request: {error}"))?
-        .check()
-        .map_err(|error| format!("failed to move the X11 overlay: {error}"))?;
-    connection
-        .flush()
-        .map_err(|error| format!("failed to flush the X11 overlay move: {error}"))
+            monitor,
+            size,
+            anchor: anchor.to_owned(),
+        };
+        let checked_at = Instant::now();
+        if force {
+            self.applied = None;
+        }
+        if self
+            .applied
+            .as_ref()
+            .is_some_and(|applied| applied.is_current(&request, checked_at))
+        {
+            return Ok(());
+        }
+
+        let (connection, screen_index) = x11rb::connect(None)
+            .map_err(|error| format!("failed to connect to the X11 display: {error}"))?;
+        let root = connection
+            .setup()
+            .roots
+            .get(screen_index)
+            .ok_or_else(|| format!("X11 screen index {screen_index} was not found"))?
+            .root;
+        let (workarea_x, workarea_y, workarea_width, workarea_height) =
+            monitor_workarea(&connection, root, monitor).unwrap_or(monitor);
+        let overlay_width = size.0.min(workarea_width);
+        let overlay_height = size.1.min(workarea_height);
+        let (x, y) = anchored_position(
+            workarea_x,
+            workarea_y,
+            workarea_width,
+            workarea_height,
+            overlay_width,
+            overlay_height,
+            anchor,
+        );
+        let rectangle = (x, y, overlay_width, overlay_height);
+
+        if self
+            .applied
+            .as_ref()
+            .is_some_and(|applied| applied.request.xid == xid && applied.rectangle == rectangle)
+        {
+            raise_overlay_window(&connection, xid)?;
+        } else {
+            connection
+                .configure_window(
+                    xid,
+                    &ConfigureWindowAux::new()
+                        .x(x)
+                        .y(y)
+                        .width(overlay_width)
+                        .height(overlay_height)
+                        .stack_mode(StackMode::ABOVE),
+                )
+                .map_err(|error| format!("failed to send the X11 overlay move request: {error}"))?
+                .check()
+                .map_err(|error| format!("failed to move the X11 overlay: {error}"))?;
+        }
+        connection
+            .flush()
+            .map_err(|error| format!("failed to flush the X11 overlay move: {error}"))?;
+        self.applied = Some(AppliedOverlayPosition {
+            request,
+            rectangle,
+            checked_at,
+        });
+        Ok(())
+    }
 }
 
 /// คำนวณมุมของหน้าต่างขนาดจริงตามตำแหน่ง 9 จุดภายใน work area ที่เลือก
@@ -223,18 +282,11 @@ fn raise_overlay_window<C: Connection>(connection: &C, window: Window) -> Result
 fn monitor_workarea<C: Connection>(
     connection: &C,
     root: Window,
-    atoms: &Atoms,
     monitor: (i32, i32, u32, u32),
 ) -> Option<(i32, i32, u32, u32)> {
+    let current_desktop = intern_atom(connection, b"_NET_CURRENT_DESKTOP").ok()?;
     let desktop = connection
-        .get_property(
-            false,
-            root,
-            atoms.net_current_desktop,
-            AtomEnum::CARDINAL,
-            0,
-            1,
-        )
+        .get_property(false, root, current_desktop, AtomEnum::CARDINAL, 0, 1)
         .ok()?
         .reply()
         .ok()?
@@ -370,7 +422,6 @@ fn remove_take_focus_protocol<C: Connection>(
 
 /// Atom ที่ใช้กำหนด type, layer, workspace และรายการหน้าต่าง
 struct Atoms {
-    net_current_desktop: Atom,
     net_startup_id: Atom,
     net_wm_user_time: Atom,
     net_wm_user_time_window: Atom,
@@ -389,7 +440,6 @@ impl Atoms {
     /// โหลด atom จาก X server สำหรับ connection ปัจจุบัน
     fn load<C: Connection>(connection: &C) -> Result<Self, String> {
         Ok(Self {
-            net_current_desktop: intern_atom(connection, b"_NET_CURRENT_DESKTOP")?,
             net_startup_id: intern_atom(connection, b"_NET_STARTUP_ID")?,
             net_wm_user_time: intern_atom(connection, b"_NET_WM_USER_TIME")?,
             net_wm_user_time_window: intern_atom(connection, b"_NET_WM_USER_TIME_WINDOW")?,
@@ -417,4 +467,36 @@ fn intern_atom<C: Connection>(connection: &C, name: &[u8]) -> Result<Atom, Strin
         .reply()
         .map(|reply| reply.atom)
         .map_err(|error| format!("failed to read an X11 atom: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rechecks_placement_when_size_changes_or_workarea_check_expires() {
+        let now = Instant::now();
+        let mut placement = AppliedOverlayPosition {
+            request: OverlayPositionRequest {
+                xid: 1,
+                monitor: (0, 0, 1920, 1080),
+                size: (600, 100),
+                anchor: "bottom-center".to_owned(),
+            },
+            rectangle: (660, 948, 600, 100),
+            checked_at: now,
+        };
+        let request = OverlayPositionRequest {
+            xid: 1,
+            monitor: (0, 0, 1920, 1080),
+            size: (600, 100),
+            anchor: "bottom-center".to_owned(),
+        };
+
+        assert!(placement.is_current(&request, now + Duration::from_millis(100)));
+        assert!(!placement.is_current(&request, now + WORKAREA_REFRESH_INTERVAL));
+
+        placement.request.size.1 += 20;
+        assert!(!placement.is_current(&request, now + Duration::from_millis(100)));
+    }
 }
