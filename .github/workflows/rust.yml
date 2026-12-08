@@ -12,6 +12,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.92.0"
+  PIPEWIRE_VERSION: "1.6.9"
+  PIPEWIRE_PREFIX: /tmp/subtitle-live-pipewire-${{ github.run_id }}
 
 jobs:
   format:
@@ -21,36 +24,67 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: |
-          rustup toolchain install 1.92.0 --profile minimal --component rustfmt
-          rustup default 1.92.0
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+          rustup default "$RUST_VERSION"
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-  build:
-    name: CPU build and test
+  prepare_pipewire:
+    name: Prepare PipeWire SDK
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v7
-      - name: Install Ubuntu dependencies
+      - name: Install PipeWire build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends build-essential clang cmake libclang-dev libdbus-1-dev libgtk-4-dev libadwaita-1-dev meson ninja-build pkg-config pulseaudio-utils
-      - name: Build PipeWire 1.6.9 development libraries
+          sudo apt-get install --yes --no-install-recommends build-essential ca-certificates curl libdbus-1-dev meson ninja-build pkg-config
+      - name: Download and verify PipeWire source
         run: |
-          archive="$RUNNER_TEMP/pipewire-1.6.9.tar.bz2"
-          prefix="$RUNNER_TEMP/pipewire"
-          curl --fail --silent --show-error --location --retry 3 --output "$archive" https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/1.6.9/pipewire-1.6.9.tar.bz2
+          archive="$RUNNER_TEMP/pipewire-$PIPEWIRE_VERSION.tar.bz2"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" "https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/$PIPEWIRE_VERSION/pipewire-$PIPEWIRE_VERSION.tar.bz2"
           printf '%s  %s\n' '0cde58c124825bad462b32ab79f9aa286ee7b113cc73a5cda923a4365e752657' "$archive" | sha256sum --check
           tar -xjf "$archive" -C "$RUNNER_TEMP"
-          meson setup "$RUNNER_TEMP/pipewire-build" "$RUNNER_TEMP/pipewire-1.6.9" --prefix "$prefix" --libdir lib --wrap-mode=nodownload -Dauto_features=disabled -Dtests=disabled -Dexamples=disabled -Dpipewire-jack=disabled -Dpipewire-v4l2=disabled '-Dsession-managers=[]'
+      - name: Build and install PipeWire SDK
+        run: |
+          meson setup "$RUNNER_TEMP/pipewire-build" "$RUNNER_TEMP/pipewire-$PIPEWIRE_VERSION" --prefix "$PIPEWIRE_PREFIX" --libdir lib --wrap-mode=nodownload -Dauto_features=disabled -Dtests=disabled -Dexamples=disabled -Dpipewire-jack=disabled -Dpipewire-v4l2=disabled '-Dsession-managers=[]'
           meson install -C "$RUNNER_TEMP/pipewire-build"
-          printf 'PKG_CONFIG_PATH=%s\n' "$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
-          printf 'LD_LIBRARY_PATH=%s\n' "$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Pack PipeWire SDK
+        run: tar -czf "$RUNNER_TEMP/pipewire-sdk.tar.gz" -C "$(dirname "$PIPEWIRE_PREFIX")" "$(basename "$PIPEWIRE_PREFIX")"
+      - name: Upload PipeWire SDK
+        uses: actions/upload-artifact@v7
+        with:
+          name: pipewire-sdk
+          path: ${{ runner.temp }}/pipewire-sdk.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  build:
+    name: CPU build and test
+    needs: [format, prepare_pipewire]
+    runs-on: ubuntu-22.04
+    env:
+      COMPUTE_BACKEND: cpu
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install application build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential clang cmake libclang-dev libdbus-1-3 libgtk-4-dev libadwaita-1-dev pkg-config pulseaudio-utils
+      - name: Download PipeWire SDK
+        uses: actions/download-artifact@v8
+        with:
+          name: pipewire-sdk
+          path: ${{ runner.temp }}
+      - name: Activate PipeWire SDK
+        run: |
+          tar -xzf "$RUNNER_TEMP/pipewire-sdk.tar.gz" -C "$(dirname "$PIPEWIRE_PREFIX")"
+          printf 'PKG_CONFIG_PATH=%s\n' "$PIPEWIRE_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          printf 'LD_LIBRARY_PATH=%s\n' "$PIPEWIRE_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - name: Install Rust
         run: |
-          rustup toolchain install 1.92.0 --profile minimal
-          rustup default 1.92.0
-      - name: Build
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Build CPU binaries
         run: make build
-      - name: Test
+      - name: Run CPU tests
         run: make test
