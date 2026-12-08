@@ -2,9 +2,9 @@ name: Rust CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
   pull_request:
-    branches: [ "main" ]
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:
@@ -34,33 +34,15 @@ jobs:
       - name: Install Ubuntu dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            build-essential \
-            clang \
-            cmake \
-            libclang-dev \
-            libdbus-1-dev \
-            libgtk-4-dev \
-            libadwaita-1-dev \
-            meson \
-            ninja-build \
-            pkg-config \
-            pulseaudio-utils
+          sudo apt-get install --yes --no-install-recommends build-essential clang cmake libclang-dev libdbus-1-dev libgtk-4-dev libadwaita-1-dev meson ninja-build pkg-config pulseaudio-utils
       - name: Build PipeWire 1.6.9 development libraries
         run: |
           archive="$RUNNER_TEMP/pipewire-1.6.9.tar.bz2"
           prefix="$RUNNER_TEMP/pipewire"
-          curl --fail --silent --show-error --location --retry 3 \
-            --output "$archive" \
-            https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/1.6.9/pipewire-1.6.9.tar.bz2
-          printf '%s  %s\n' '0cde58c124825bad462b32ab79f9aa286ee7b113cc73a5cda923a4365e752657' "$archive" |
-            sha256sum --check
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/1.6.9/pipewire-1.6.9.tar.bz2
+          printf '%s  %s\n' '0cde58c124825bad462b32ab79f9aa286ee7b113cc73a5cda923a4365e752657' "$archive" | sha256sum --check
           tar -xjf "$archive" -C "$RUNNER_TEMP"
-          meson setup "$RUNNER_TEMP/pipewire-build" "$RUNNER_TEMP/pipewire-1.6.9" \
-            --prefix "$prefix" --libdir lib --wrap-mode=nodownload \
-            -Dauto_features=disabled -Dtests=disabled -Dexamples=disabled \
-            -Dpipewire-jack=disabled -Dpipewire-v4l2=disabled \
-            '-Dsession-managers=[]'
+          meson setup "$RUNNER_TEMP/pipewire-build" "$RUNNER_TEMP/pipewire-1.6.9" --prefix "$prefix" --libdir lib --wrap-mode=nodownload -Dauto_features=disabled -Dtests=disabled -Dexamples=disabled -Dpipewire-jack=disabled -Dpipewire-v4l2=disabled '-Dsession-managers=[]'
           meson install -C "$RUNNER_TEMP/pipewire-build"
           printf 'PKG_CONFIG_PATH=%s\n' "$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           printf 'LD_LIBRARY_PATH=%s\n' "$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
