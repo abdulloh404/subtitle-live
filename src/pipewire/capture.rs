@@ -8,7 +8,7 @@ use std::{mem::size_of, time::Instant};
 
 use libspa_sys as spa_sys;
 use pipewire as pw;
-use pw::{prelude::*, spa};
+use pw::spa;
 
 use crate::{
     audio::{AudioBufferPool, LatestQueue, SAMPLE_RATE_HZ, SourceAudioChunk},
@@ -34,7 +34,9 @@ const CAPTURE_BUFFER_MAX_SAMPLES: usize = SAMPLE_RATE_HZ as usize;
 
 /// เจ้าของ PipeWire stream ที่กำลัง capture และตัดการเชื่อมต่อได้อย่างปลอดภัย
 pub(super) struct CaptureSession {
-    stream: pw::stream::Stream<CaptureUserData>,
+    /// ยกเลิกการลงทะเบียน listener ก่อนทำลาย stream
+    _listener: pw::stream::StreamListener<CaptureUserData>,
+    stream: pw::stream::StreamRc,
     generation: u64,
 }
 
@@ -52,7 +54,7 @@ impl CaptureSession {
 
 /// สร้าง capture stream ที่เจาะจง node และร้องขอเสียง mono `f32` 16 kHz
 pub(super) fn create_capture(
-    mainloop: &pw::MainLoop,
+    core: &pw::core::CoreRc,
     info: &StreamInfo,
     generation: u64,
     audio: LatestQueue<SourceAudioChunk>,
@@ -70,94 +72,104 @@ pub(super) fn create_capture(
             )
         })?;
 
-    let stream = pw::stream::Stream::with_user_data(
-        mainloop,
+    let stream = pw::stream::StreamRc::new(
+        core.clone(),
         "subtitle-live-selected-capture",
-        pw::properties! {
+        pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
             *pw::keys::MEDIA_ROLE => "Speech",
             "target.object" => target,
             "node.dont-reconnect" => "true",
         },
-        CaptureUserData {
-            audio,
-            source_id: info.runtime_id,
-            generation,
-            buffers: AudioBufferPool::new(CAPTURE_BUFFER_COUNT, CAPTURE_BUFFER_MAX_SAMPLES),
-        },
     )
-    .state_changed({
-        let state_events = events.clone();
-        let source_id = info.runtime_id;
-        let audio_generation = generation;
-        move |_, state| match state {
-            pw::stream::StreamState::Streaming => {
-                let _ = state_events.send(AudioSourceEvent::CaptureStarted {
-                    runtime_id: source_id,
-                    audio_generation,
-                });
-            }
-            pw::stream::StreamState::Error(message) => {
-                let _ = state_events.send(AudioSourceEvent::CaptureError {
-                    runtime_id: source_id,
-                    audio_generation,
-                    message: format!("PipeWire capture failed for stream {source_id}: {message}"),
-                });
-            }
-            _ => {}
-        }
-    })
-    .process(|stream, user_data| {
-        let Some(mut buffer) = stream.dequeue_buffer() else {
-            return;
-        };
-        let Some(data) = buffer.datas_mut().first_mut() else {
-            return;
-        };
-
-        let offset = data.chunk().offset() as usize;
-        let size = data.chunk().size() as usize;
-        let Some(bytes) = data.data() else {
-            return;
-        };
-        let end = offset.saturating_add(size).min(bytes.len());
-        if offset >= end {
-            return;
-        }
-
-        let sample_bytes = &bytes[offset..end];
-        let sample_count = sample_bytes.len() / size_of::<f32>();
-        // pool ว่างหรือ quantum ใหญ่กว่าที่เตรียมไว้ให้ทิ้งรอบนี้แทนการ allocate/block
-        let Some(mut samples) = user_data.buffers.try_acquire(sample_count) else {
-            return;
-        };
-        // อ่านเฉพาะช่วงที่ PipeWire ระบุใน chunk และไม่แตะ padding ของบัฟเฟอร์
-        for sample in sample_bytes.chunks_exact(size_of::<f32>()) {
-            samples.push(f32::from_le_bytes([
-                sample[0], sample[1], sample[2], sample[3],
-            ]));
-        }
-        let captured_end = Instant::now();
-        let sample_duration =
-            std::time::Duration::from_secs_f64(samples.len() as f64 / SAMPLE_RATE_HZ as f64);
-        // ห้ามทำ formatting หรือ I/O ของ log ใน callback นี้ เพราะจะรบกวน PipeWire
-        user_data.audio.push_latest(SourceAudioChunk {
-            generation: user_data.generation,
-            source_id: user_data.source_id,
-            samples,
-            captured_at: captured_end
-                .checked_sub(sample_duration)
-                .unwrap_or(captured_end),
-        });
-    })
-    .create()
     .map_err(|error| {
         format!(
             "failed to create capture for stream {}: {error}",
             info.runtime_id
         )
     })?;
+
+    let listener = stream
+        .add_local_listener_with_user_data(CaptureUserData {
+            audio,
+            source_id: info.runtime_id,
+            generation,
+            buffers: AudioBufferPool::new(CAPTURE_BUFFER_COUNT, CAPTURE_BUFFER_MAX_SAMPLES),
+        })
+        .state_changed({
+            let state_events = events.clone();
+            let source_id = info.runtime_id;
+            let audio_generation = generation;
+            move |_, _, _, state| match state {
+                pw::stream::StreamState::Streaming => {
+                    let _ = state_events.send(AudioSourceEvent::CaptureStarted {
+                        runtime_id: source_id,
+                        audio_generation,
+                    });
+                }
+                pw::stream::StreamState::Error(message) => {
+                    let _ = state_events.send(AudioSourceEvent::CaptureError {
+                        runtime_id: source_id,
+                        audio_generation,
+                        message: format!(
+                            "PipeWire capture failed for stream {source_id}: {message}"
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        })
+        .process(|stream, user_data| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let Some(data) = buffer.datas_mut().first_mut() else {
+                return;
+            };
+
+            let offset = data.chunk().offset() as usize;
+            let size = data.chunk().size() as usize;
+            let Some(bytes) = data.data() else {
+                return;
+            };
+            let end = offset.saturating_add(size).min(bytes.len());
+            if offset >= end {
+                return;
+            }
+
+            let sample_bytes = &bytes[offset..end];
+            let sample_count = sample_bytes.len() / size_of::<f32>();
+            // pool ว่างหรือ quantum ใหญ่กว่าที่เตรียมไว้ให้ทิ้งรอบนี้แทนการ allocate/block
+            let Some(mut samples) = user_data.buffers.try_acquire(sample_count) else {
+                return;
+            };
+            // อ่านเฉพาะช่วงที่ PipeWire ระบุใน chunk และไม่แตะ padding ของบัฟเฟอร์
+            for sample in sample_bytes.chunks_exact(size_of::<f32>()) {
+                samples.push(f32::from_le_bytes([
+                    sample[0], sample[1], sample[2], sample[3],
+                ]));
+            }
+            let captured_end = Instant::now();
+            let sample_duration =
+                std::time::Duration::from_secs_f64(samples.len() as f64 / SAMPLE_RATE_HZ as f64);
+            // ห้ามทำ formatting หรือ I/O ของ log ใน callback นี้ เพราะจะรบกวน PipeWire
+            user_data.audio.push_latest(SourceAudioChunk {
+                generation: user_data.generation,
+                source_id: user_data.source_id,
+                samples,
+                captured_at: captured_end
+                    .checked_sub(sample_duration)
+                    .unwrap_or(captured_end),
+            });
+        })
+        .register()
+        .map_err(|error| {
+            format!(
+                "failed to register capture listener for stream {}: {error}",
+                info.runtime_id
+            )
+        })?;
 
     // การกำหนด format ตรงนี้ให้ PipeWire/session manager ทำ conversion ก่อน callback
     let format = spa::pod::Value::Object(spa::pod::Object {
@@ -196,11 +208,13 @@ pub(super) fn create_capture(
             .map_err(|error| format!("failed to serialize capture format: {error}"))?
             .0
             .into_inner();
-    let mut params = [values.as_ptr().cast()];
+    let pod = spa::pod::Pod::from_bytes(&values)
+        .ok_or_else(|| format!("invalid capture format for stream {}", info.runtime_id))?;
+    let mut params = [pod];
 
     stream
         .connect(
-            spa::Direction::Input,
+            spa::utils::Direction::Input,
             Some(info.runtime_id),
             pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
@@ -212,5 +226,9 @@ pub(super) fn create_capture(
             )
         })?;
 
-    Ok(CaptureSession { stream, generation })
+    Ok(CaptureSession {
+        _listener: listener,
+        stream,
+        generation,
+    })
 }

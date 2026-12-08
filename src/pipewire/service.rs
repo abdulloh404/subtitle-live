@@ -13,7 +13,7 @@ use std::{
 };
 
 use pipewire as pw;
-use pw::spa::prelude::*;
+use pw::spa::utils::dict::DictRef;
 
 use crate::{
     audio::{LatestQueue, SourceAudioChunk},
@@ -182,12 +182,12 @@ fn run_service(
     pw::init();
 
     let result = (|| -> Result<(), pw::Error> {
-        let mainloop = pw::MainLoop::new()?;
-        let context = pw::Context::new(&mainloop)?;
-        let core = context.connect(None)?;
+        let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+        let context = pw::context::ContextRc::new(&mainloop, None)?;
+        let core = context.connect_rc(None)?;
         let registry = core.get_registry()?;
         let state = Rc::new(RefCell::new(ServiceState::new(
-            mainloop.clone(),
+            core.clone(),
             events.clone(),
             audio,
         )));
@@ -219,7 +219,7 @@ fn run_service(
 
         let command_state = Rc::clone(&state);
         let command_loop = mainloop.clone();
-        let _commands = command_receiver.attach(&mainloop, move |command| {
+        let _commands = command_receiver.attach(mainloop.loop_(), move |command| {
             let mut state = command_state.borrow_mut();
             match command {
                 Command::SetSelected {
@@ -248,8 +248,8 @@ fn run_service(
 
 /// สถานะทั้งหมดที่ต้องแก้บน PipeWire service thread เท่านั้น
 struct ServiceState {
-    /// main loop ที่ใช้สร้างและควบคุม capture stream
-    mainloop: pw::MainLoop,
+    /// การเชื่อมต่อ PipeWire ที่ใช้ร่วมกันระหว่าง registry และ capture stream
+    core: pw::core::CoreRc,
     /// channel ส่ง graph/capture event กลับไปยัง application runtime
     events: mpsc::Sender<AudioSourceEvent>,
     /// คิวเสียงร่วมที่ callback ใช้ส่งข้อมูลไป mixer โดยไม่รอ
@@ -268,12 +268,12 @@ struct ServiceState {
 
 impl ServiceState {
     fn new(
-        mainloop: pw::MainLoop,
+        core: pw::core::CoreRc,
         events: mpsc::Sender<AudioSourceEvent>,
         audio: LatestQueue<SourceAudioChunk>,
     ) -> Self {
         Self {
-            mainloop,
+            core,
             events,
             audio,
             streams: HashMap::new(),
@@ -352,7 +352,7 @@ impl ServiceState {
             .collect();
         for stream in missing {
             match create_capture(
-                &self.mainloop,
+                &self.core,
                 &stream,
                 self.audio_generation,
                 self.audio.clone(),
@@ -392,13 +392,11 @@ impl ServiceState {
 }
 
 /// แปลง PipeWire registry object เฉพาะ playback audio node เป็นชนิดภายในระบบ
-fn normalize_stream(
-    object: &pw::registry::GlobalObject<pw::spa::dict::ForeignDict>,
-) -> Option<StreamInfo> {
+fn normalize_stream(object: &pw::registry::GlobalObject<&DictRef>) -> Option<StreamInfo> {
     if object.type_ != pw::types::ObjectType::Node {
         return None;
     }
-    let properties = object.props.as_ref()?;
+    let properties = object.props?;
     if properties.get(*pw::keys::MEDIA_CLASS) != Some("Stream/Output/Audio") {
         return None;
     }
@@ -417,7 +415,7 @@ fn normalize_stream(
 }
 
 /// คัดลอก property ที่มีค่าออกจาก dictionary ซึ่งมีอายุผูกกับ PipeWire object
-fn owned_property(properties: &pw::spa::dict::ForeignDict, key: &str) -> Option<String> {
+fn owned_property(properties: &DictRef, key: &str) -> Option<String> {
     properties
         .get(key)
         .filter(|value| !value.is_empty())

@@ -85,6 +85,9 @@ sudo apt install --yes --no-install-recommends \
   pulseaudio-utils xwayland
 ```
 
+The app uses the system PipeWire library found by `pkg-config`. The Rust
+bindings accept the registry permission flags used by PipeWire 1.6.9.
+
 Optional GNOME tray support:
 
 ```bash
