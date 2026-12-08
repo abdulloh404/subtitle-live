@@ -297,11 +297,12 @@ make model
 The download script pins the source revision, verifies SHA-256, and installs
 the file under `~/.subtitle-live/models`.
 
-Other benchmark models are available but require more disk space and memory:
+Additional models are available for latency and accuracy comparisons:
 
 ```bash
 MODEL=medium.en make model
 MODEL=large-v3-turbo make model
+MODEL=large-v3-turbo-q5_0 make model
 ```
 
 | Model | Download size | Intended use |
@@ -309,6 +310,7 @@ MODEL=large-v3-turbo make model
 | `small.en` | 488 MB | Initial latency validation |
 | `medium.en` | 1.53 GB | Accuracy/latency comparison |
 | `large-v3-turbo` | 1.62 GB | Accuracy/latency comparison |
+| `large-v3-turbo-q5_0` | 574 MB | Quantized Turbo model for accuracy/latency comparison |
 
 Models can also be selected and downloaded from **Speech Recognition** in the
 settings window.

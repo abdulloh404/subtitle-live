@@ -25,9 +25,15 @@ case "${model_id}" in
         model_sha256="1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
         model_revision="6034871ec87c84e342efab769d4c5c06cd126db3"
         ;;
+    large-v3-turbo-q5_0)
+        model_file="ggml-large-v3-turbo-q5_0.bin"
+        model_size="574 MB"
+        model_sha256="394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+        model_revision="98aa99a0a9db05ae2342309f5096248665f7cba3"
+        ;;
     *)
         printf 'Unsupported model: %s\n' "${model_id}" >&2
-        printf 'Available models: small.en, medium.en, large-v3-turbo\n' >&2
+        printf 'Available models: small.en, medium.en, large-v3-turbo, large-v3-turbo-q5_0\n' >&2
         exit 2
         ;;
 esac

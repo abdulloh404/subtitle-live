@@ -33,7 +33,7 @@ pub struct WhisperModel {
 }
 
 /// รายการ model ที่ใช้ใน milestone benchmark ของโปรเจกต์
-pub const WHISPER_MODELS: [WhisperModel; 3] = [
+pub const WHISPER_MODELS: [WhisperModel; 4] = [
     WhisperModel {
         id: "small.en",
         file_name: "ggml-small.en.bin",
@@ -57,6 +57,14 @@ pub const WHISPER_MODELS: [WhisperModel; 3] = [
         size_label: "1.62 GB",
         download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/6034871ec87c84e342efab769d4c5c06cd126db3/ggml-large-v3-turbo.bin",
         sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+    },
+    WhisperModel {
+        id: "large-v3-turbo-q5_0",
+        file_name: "ggml-large-v3-turbo-q5_0.bin",
+        size_bytes: 574_041_195,
+        size_label: "574 MB",
+        download_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/98aa99a0a9db05ae2342309f5096248665f7cba3/ggml-large-v3-turbo-q5_0.bin",
+        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
     },
 ];
 
@@ -363,10 +371,14 @@ mod tests {
 
     #[test]
     fn benchmark_models_have_stable_catalog_entries() {
-        assert_eq!(WHISPER_MODELS.len(), 3);
+        assert_eq!(WHISPER_MODELS.len(), 4);
         assert_eq!(whisper_model("small.en"), Some(WHISPER_MODELS[0]));
         assert_eq!(whisper_model("medium.en"), Some(WHISPER_MODELS[1]));
         assert_eq!(whisper_model("large-v3-turbo"), Some(WHISPER_MODELS[2]));
+        assert_eq!(
+            whisper_model("large-v3-turbo-q5_0"),
+            Some(WHISPER_MODELS[3])
+        );
     }
 
     #[test]

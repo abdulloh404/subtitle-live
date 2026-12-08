@@ -93,7 +93,7 @@ impl AppConfig {
         if self.stt.model_path.is_none() && whisper_model(&self.stt.model).is_none() {
             return Err(ConfigValidationError::new(
                 "stt.model",
-                "must be small.en, medium.en, or large-v3-turbo when stt.model_path is not configured",
+                "must be small.en, medium.en, large-v3-turbo, or large-v3-turbo-q5_0 when stt.model_path is not configured",
             ));
         }
         if self
