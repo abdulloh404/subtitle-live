@@ -18,7 +18,7 @@ jobs:
     name: Format
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         run: |
           rustup toolchain install 1.92.0 --profile minimal --component rustfmt
@@ -30,7 +30,7 @@ jobs:
     name: CPU build and test
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Ubuntu dependencies
         run: |
           sudo apt-get update
