@@ -68,9 +68,8 @@ optimized binaries.
 
 ## 1. Install the Build Dependencies
 
-The current CI build uses Ubuntu 24.04. The project also targets compatible
-Ubuntu 22.04 systems, subject to the ROCm support matrix for the exact GPU,
-kernel, and ROCm release.
+CI builds on Ubuntu 22.04 with PipeWire 1.6.9 development libraries. ROCm
+support depends on the exact GPU, kernel, and ROCm release.
 
 Install the common source-build packages:
 
@@ -81,12 +80,14 @@ sudo apt install --yes --no-install-recommends \
   build-essential clang cmake libclang-dev pkg-config \
   libatomic1 libquadmath0 \
   libgtk-4-dev libadwaita-1-dev \
-  libpipewire-0.3-dev libspa-0.2-dev \
   pulseaudio-utils xwayland
 ```
 
-The app uses the system PipeWire library found by `pkg-config`. The Rust
-bindings accept the registry permission flags used by PipeWire 1.6.9.
+On Ubuntu 24.04, install `libpipewire-0.3-dev` and `libspa-0.2-dev` from APT.
+On Ubuntu 22.04, use a newer PipeWire and SPA development installation, such
+as the 1.6.9 release used in CI. The Rust bindings need APIs introduced after
+Ubuntu 22.04's stock PipeWire 0.3.48. The build finds both development packages
+through `pkg-config`.
 
 Optional GNOME tray support:
 
